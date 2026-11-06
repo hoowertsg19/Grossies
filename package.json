@@ -1,0 +1,13 @@
+{
+  "name": "grossie",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Grossie - coordinador local multiagente con memoria persistente",
+  "engines": { "node": ">=22.10.0" },
+  "scripts": {
+    "dev": "node --disable-warning=ExperimentalWarning --watch --experimental-strip-types src/server.ts",
+    "start": "node --disable-warning=ExperimentalWarning --experimental-strip-types src/server.ts",
+    "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test test/*.test.ts"
+  }
+}
