@@ -5,21 +5,14 @@ import type {
   PermissionScope,
   ProviderId,
   RetryPolicy,
-  StructuredError
+  StructuredError,
+  TaskStatus
 } from "./common.ts";
 import type { ContextCheckpoint } from "./memory.ts";
 import type { ExecutionEvent } from "./provider.ts";
 
+export type { TaskStatus } from "./common.ts";
 export type AgentRole = "director" | "scout" | "architect" | "implementer" | "reviewer";
-
-export type TaskStatus =
-  | "pending"
-  | "awaiting-approval"
-  | "running"
-  | "completed"
-  | "failed"
-  | "interrupted"
-  | "cancelled";
 
 /**
  * Identidad, rol, asignación de proveedor/modelo y permisos de un agente.
@@ -88,7 +81,7 @@ export interface VerificationResult {
   passed: boolean;
   checks: VerificationCheck[];
   evaluatedAt: string;
-   blockingIssues: string[];
+  blockingIssues: string[];
 }
 
 /**

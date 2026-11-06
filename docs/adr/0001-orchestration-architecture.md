@@ -51,11 +51,12 @@ Necesitamos establecer los contratos fundamentales en TypeScript que separen el 
 
 Adoptamos la **Opción C**: establecer una capa de contratos modulares en `src/contracts/` que rija toda evolución a partir del Sprint 1, bajo las siguientes reglas de diseño obligatorias:
 
-1. **Separación en tres pilares independientes:**
-   - **Orquestación (`src/contracts/orchestration.ts`):** `Agent`, `Task`, `VerificationResult`, `Orchestrator`.
+1. **Separación modular sin dependencias circulares:**
+   - **Tipos transversales (`src/contracts/common.ts`):** `TaskStatus` (definición canónica única), `PermissionScope`, `ApprovalRequest`, `StructuredError`, `RetryPolicy`, `Provenance`.
    - **Proveedores y Modelos (`src/contracts/provider.ts`):** `ProviderAdapter`, `ModelRegistry`, `ModelDescriptor`, `ExecutionEvent`, `QuotaSnapshot`.
-   - **Memoria y Continuidad (`src/contracts/memory.ts`):** `MemoryStore`, `MemoryEntry`, `ContextCheckpoint`, `HandoffPackage`.
-   - **Tipos transversales (`src/contracts/common.ts`):** `PermissionScope`, `ApprovalRequest`, `StructuredError`, `RetryPolicy`, `Provenance`.
+   - **Memoria y Continuidad (`src/contracts/memory.ts`):** `MemoryStore`, `MemoryEntry`, `ContextCheckpoint`, `CheckpointTaskSummary`.
+   - **Orquestación (`src/contracts/orchestration.ts`):** `Agent`, `Task`, `VerificationResult`, `Orchestrator`.
+   - **Validadores y Puente Legacy (`src/contracts/validators.ts` y `src/contracts/legacy-bridge.ts`):** Reglas puras de permisos/reintentos separadas de los adaptadores de compatibilidad con `src/domain.ts` (v0.1).
 
 2. **Streaming y Cancelación de Primera Clase:**
    - `ProviderAdapter.execute()` devuelve `AsyncIterable<ExecutionEvent>` y acepta señales de cancelación/timeout, además del método explícito `cancel(runId, reason?)`.

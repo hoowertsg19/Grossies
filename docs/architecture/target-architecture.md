@@ -1,6 +1,6 @@
 # Arquitectura Objetivo de Grossie — Orquestación Multiagente y Multimodelo
 
-> **Historia Jira:** GROS-10 — Auditar v0.1 y establecer contratos del core  
+> **Historia Jira:** GROS-10 — Auditar v0.1 y establecer contratos del core
 > **Estado:** Diseño aprobado para evolución desde v0.1.0 hacia Slices 1–3
 
 ---
@@ -90,7 +90,7 @@ Para garantizar **cero regresiones** en la aplicación actual:
 
 1. **Sprint 1 / GROS-10 (Actual):**
    - `src/domain.ts`, `src/store.ts`, `src/planner.ts`, `src/context.ts`, `src/runner.ts` y `src/server.ts` mantienen su comportamiento actual intacto.
-   - Se introduce `src/contracts/` con las interfaces del core, constructores de validación y adaptadores de conversión (`toContractAgent`, `toContractTask`, `createContextCheckpoint`) probados unitariamente.
+   - Se introduce `src/contracts/` con las interfaces puras del core (`common.ts`, `provider.ts`, `memory.ts`, `orchestration.ts`), validadores (`validators.ts`) y el puente de transición (`legacy-bridge.ts`: `toContractAgent`, `toContractTask`, `buildCheckpointFromState`) probados unitariamente sin dependencias circulares.
 2. **Sprint 1 / GROS-11 y GROS-12:**
    - Se añade pipeline de CI y se refactoriza `src/runner.ts` para implementar formalmente `ProviderAdapter` (`CodexAdapter`) con gestión limpia de árbol de procesos y eventos tipados.
 3. **Sprint 1–2 / GROS-13, GROS-14 y GROS-15:**

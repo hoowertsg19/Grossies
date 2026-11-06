@@ -1,7 +1,7 @@
 # Estado Actual de Grossie (v0.1.0) — Auditoría Técnica
 
-> **Historia Jira:** GROS-10 — Auditar v0.1 y establecer contratos del core  
-> **Versión auditada:** `0.1.0` (commit base `963473b`)  
+> **Historia Jira:** GROS-10 — Auditar v0.1 y establecer contratos del core
+> **Versión auditada:** `0.1.0` (commit base `963473b`)
 > **Entorno verificado:** Windows 10/11 · Node.js `v26.7.0` (`>=22.10.0`) · Sin dependencias externas (`node_modules` ausente)
 
 ---

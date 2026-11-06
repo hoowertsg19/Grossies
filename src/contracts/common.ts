@@ -1,5 +1,5 @@
 /**
- * Contratos transversales de seguridad, permisos, aprobación humana,
+ * Contratos transversales de estados, seguridad, permisos, aprobación humana,
  * procedencia (provenance), errores estructurados y políticas de reintento.
  *
  * Se evita el uso de `enum` para mantener compatibilidad directa con
@@ -8,6 +8,19 @@
 
 /** Proveedores conocidos más extensión abierta para futuros adaptadores. */
 export type ProviderId = "codex" | "opencode" | "google-gemini" | "manual" | (string & {});
+
+/**
+ * Definición canónica única del ciclo de vida de una tarea en Grossie.
+ * Compartida entre orquestación, memoria y checkpoints para evitar desalineaciones.
+ */
+export type TaskStatus =
+  | "pending"
+  | "awaiting-approval"
+  | "running"
+  | "completed"
+  | "failed"
+  | "interrupted"
+  | "cancelled";
 
 /**
  * Permisos granulares asignables a un agente o ejecución.

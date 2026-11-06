@@ -7,19 +7,26 @@ import { AGENTS } from "../src/domain.ts";
 import { planMission } from "../src/planner.ts";
 import { Store } from "../src/store.ts";
 import {
-  buildCheckpointFromState,
   canExecuteWithPermissions,
   canRetryTask,
   createStructuredError,
-  createUnknownQuota,
+  createUnknownQuota
+} from "../src/contracts/validators.ts";
+import {
+  buildCheckpointFromState,
+  summarizeCheckpointTask,
   toContractAgent,
-  toContractTask,
-  type ExecutionEvent,
-  type ExecutionInput,
-  type ProviderAdapter,
-  type ProviderCapabilities,
-  type ProviderHealth,
-  type QuotaSnapshot
+  toContractTask
+} from "../src/contracts/legacy-bridge.ts";
+import type {
+  CheckpointTaskSummary,
+  ExecutionEvent,
+  ExecutionInput,
+  ProviderAdapter,
+  ProviderCapabilities,
+  ProviderHealth,
+  QuotaSnapshot,
+  TaskStatus
 } from "../src/contracts/index.ts";
 
 test("adapta agentes y tareas v0.1 a contratos sin falsificar el modelo efectivo", () => {
@@ -38,6 +45,25 @@ test("adapta agentes y tareas v0.1 a contratos sin falsificar el modelo efectivo
   assert.deepEqual(contractTask.permissions, ["read-only"]);
 });
 
+test("TaskStatus unificado soporta awaiting-approval tanto en Task como en CheckpointTaskSummary", () => {
+  const legacyTask = planMission("mission-approval", "Validar estado awaiting-approval")[0];
+  const contractTask = toContractTask(legacyTask);
+  const status: TaskStatus = "awaiting-approval";
+  contractTask.status = status;
+  contractTask.approvalStatus = "pending";
+
+  const summary: CheckpointTaskSummary = summarizeCheckpointTask({
+    ...legacyTask,
+    status: "awaiting-approval",
+    output: ""
+  });
+
+  assert.equal(contractTask.status, "awaiting-approval");
+  assert.equal(summary.status, "awaiting-approval");
+  assert.equal(summary.hasOutput, false);
+  assert.equal(summary.provenance, null);
+});
+
 test("createUnknownQuota reporta estado y confianza desconocidos sin inventar porcentajes", () => {
   const quota = createUnknownQuota("codex", "2026-11-06T12:00:00.000Z");
   assert.equal(quota.providerId, "codex");
@@ -48,31 +74,38 @@ test("createUnknownQuota reporta estado y confianza desconocidos sin inventar po
   assert.equal(quota.source, null);
 });
 
-test("canExecuteWithPermissions exige alcance del agente y aprobación humana para escritura", () => {
+test("canExecuteWithPermissions rechaza permisos vacíos y exige aprobación humana para escritura", () => {
   const readOnlyAgent = toContractAgent(AGENTS[1]);
+
+  // Permisos vacíos deben denegarse siempre
+  const deniedEmpty = canExecuteWithPermissions(readOnlyAgent, [], "approved");
+  assert.equal(deniedEmpty.allowed, false);
+  assert.match(deniedEmpty.reason ?? "", /permiso explícito/);
+
+  // Permiso read-only permitido sin requerir aprobación especial
   assert.deepEqual(
     canExecuteWithPermissions(readOnlyAgent, ["read-only"], "not-required"),
     { allowed: true, reason: null }
   );
 
+  // Permiso no asignado al agente es denegado
   const deniedByScope = canExecuteWithPermissions(readOnlyAgent, ["workspace-write"], "approved");
   assert.equal(deniedByScope.allowed, false);
   assert.match(deniedByScope.reason ?? "", /workspace-write/);
 
-  const writeCapableAgent = {
-    ...readOnlyAgent,
-    permissions: ["read-only", "workspace-write"] as const
-  };
+  // Permiso de escritura asignado pero sin aprobación humana es denegado
+  const writePermissions: ("read-only" | "workspace-write")[] = ["read-only", "workspace-write"];
   const deniedWithoutApproval = canExecuteWithPermissions(
-    { permissions: [...writeCapableAgent.permissions] },
+    { permissions: writePermissions },
     ["workspace-write"],
     "pending"
   );
   assert.equal(deniedWithoutApproval.allowed, false);
   assert.match(deniedWithoutApproval.reason ?? "", /aprobación humana/);
 
+  // Permiso de escritura asignado + aprobación humana aprobada es permitido
   const approvedWrite = canExecuteWithPermissions(
-    { permissions: [...writeCapableAgent.permissions] },
+    { permissions: writePermissions },
     ["workspace-write"],
     "approved"
   );
@@ -90,11 +123,9 @@ test("canRetryTask respeta límite de intentos y categorías de error recuperabl
   });
   assert.equal(canRetryTask(baseTask), true);
 
-  // Al alcanzar maxAttempts (2), no permite más reintentos
   baseTask.attempt = 2;
   assert.equal(canRetryTask(baseTask), false);
 
-  // Errores de autenticación o permisos no son reintentables automáticamente
   baseTask.attempt = 1;
   baseTask.structuredError = createStructuredError({
     code: "EAUTH",
@@ -215,11 +246,12 @@ test("ProviderAdapter soporta streaming de eventos, modelo efectivo y cancelaci�
   assert.equal(events[1].kind, "run.cancelled");
 });
 
-test("buildCheckpointFromState separa decisiones aprobadas de salidas IA no confiables", async () => {
+test("buildCheckpointFromState distingue estados reales y no asigna untrusted-ai-output a salidas vacías", async () => {
   const dir = await mkdtemp(join(tmpdir(), "grossie-checkpoint-"));
   try {
     const store = new Store(dir, dir);
     await store.init();
+    let taskIds: string[] = [];
     await store.change(s => {
       s.projects[0].memory = "Arquitectura hexagonal sin dependencias externas";
       s.missions.push({
@@ -229,9 +261,23 @@ test("buildCheckpointFromState separa decisiones aprobadas de salidas IA no conf
         createdAt: "2026-11-06T12:00:00.000Z"
       });
       const tasks = planMission("m-checkpoint", "Implementar contratos core");
+      // T0: completed con salida de IA
       tasks[0].status = "completed";
       tasks[0].output = "Hallazgo del explorador: 6 módulos en src/";
       tasks[0].finishedAt = "2026-11-06T12:05:00.000Z";
+      // T1: interrupted sin salida
+      tasks[1].status = "interrupted";
+      tasks[1].output = "   ";
+      tasks[1].error = "Proceso interrumpido";
+      // T2: failed con salida parcial
+      tasks[2].status = "failed";
+      tasks[2].output = "Fallo al aplicar cambios";
+      tasks[2].error = "Exit code 1";
+      // T3: pending sin salida
+      tasks[3].status = "pending";
+      tasks[3].output = "";
+
+      taskIds = tasks.map(t => t.id);
       s.tasks.push(...tasks);
     });
 
@@ -244,10 +290,30 @@ test("buildCheckpointFromState separa decisiones aprobadas de salidas IA no conf
     assert.deepEqual(checkpoint.modifiedFiles, ["src/contracts/index.ts"]);
     assert.equal(checkpoint.provenance.trust, "user-approved");
     assert.deepEqual(checkpoint.approvedDecisions, ["Arquitectura hexagonal sin dependencias externas"]);
+
+    // Conserva los 4 resúmenes con sus estados exactos para recuperación supervisada
     assert.equal(checkpoint.taskSummaries.length, 4);
-    assert.equal(checkpoint.taskSummaries[0].provenance.trust, "untrusted-ai-output");
-    assert.equal(checkpoint.pendingTaskIds.length, 3);
-    assert.equal(checkpoint.nextRecommendedAction, "Diseñar la solución");
+    assert.equal(checkpoint.taskSummaries[0].status, "completed");
+    assert.equal(checkpoint.taskSummaries[0].hasOutput, true);
+    assert.equal(checkpoint.taskSummaries[0].provenance?.trust, "untrusted-ai-output");
+
+    assert.equal(checkpoint.taskSummaries[1].status, "interrupted");
+    assert.equal(checkpoint.taskSummaries[1].hasOutput, false);
+    assert.equal(checkpoint.taskSummaries[1].provenance, null);
+    assert.equal(checkpoint.taskSummaries[1].error?.message, "Proceso interrumpido");
+
+    assert.equal(checkpoint.taskSummaries[2].status, "failed");
+    assert.equal(checkpoint.taskSummaries[2].hasOutput, true);
+    assert.equal(checkpoint.taskSummaries[2].provenance?.trust, "untrusted-ai-output");
+    assert.equal(checkpoint.taskSummaries[2].error?.message, "Exit code 1");
+
+    assert.equal(checkpoint.taskSummaries[3].status, "pending");
+    assert.equal(checkpoint.taskSummaries[3].hasOutput, false);
+    assert.equal(checkpoint.taskSummaries[3].provenance, null);
+
+    // pendingTaskIds solo contiene la tarea realmente en estado pending (T3)
+    assert.deepEqual(checkpoint.pendingTaskIds, [taskIds[3]]);
+    assert.match(checkpoint.nextRecommendedAction, /Supervisar tarea interrupted/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

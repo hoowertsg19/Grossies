@@ -1,4 +1,4 @@
-import type { Provenance, StructuredError } from "./common.ts";
+import type { Provenance, StructuredError, TaskStatus } from "./common.ts";
 
 /** Categoría semántica de un registro en la memoria del proyecto. */
 export type MemoryCategory =
@@ -26,15 +26,18 @@ export interface MemoryEntry {
 }
 
 /**
- * Resumen de una tarea previa incluido dentro de un paquete de checkpoint/handoff.
+ * Resumen de una tarea dentro de un ContextCheckpoint.
+ * Reutiliza el tipo canónico `TaskStatus` y distingue tareas sin salida (`hasOutput: false`,
+ * `provenance: null`) de aquellas que ya produjeron contenido generado por IA.
  */
 export interface CheckpointTaskSummary {
   taskId: string;
   title: string;
   agentId: string;
-  status: "pending" | "running" | "completed" | "failed" | "interrupted" | "cancelled";
+  status: TaskStatus;
+  hasOutput: boolean;
   summary: string;
-  provenance: Provenance;
+  provenance: Provenance | null;
   error: StructuredError | null;
 }
 
