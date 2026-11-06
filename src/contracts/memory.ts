@@ -39,6 +39,24 @@ export interface CheckpointTaskSummary {
   summary: string;
   provenance: Provenance | null;
   error: StructuredError | null;
+  dependsOn?: string[];
+  requestedModel?: string | null;
+  effectiveModel?: string | null;
+  modelVerified?: boolean;
+}
+
+/** Resultado verificable de una suite de pruebas ejecutada. */
+export interface CheckpointTestResult {
+  suite: string;
+  passed: boolean;
+  details?: string;
+}
+
+/** Estado comprobable del árbol de trabajo de Git. */
+export interface CheckpointWorkspaceStatus {
+  clean: boolean | null;
+  untrackedFiles: string[];
+  modifiedFiles: string[];
 }
 
 /**
@@ -61,6 +79,8 @@ export interface ContextCheckpoint {
   taskSummaries: CheckpointTaskSummary[];
   pendingTaskIds: string[];
   verificationPassed: boolean | null;
+  testResults?: CheckpointTestResult[];
+  workspaceStatus?: CheckpointWorkspaceStatus | null;
   nextRecommendedAction: string;
   provenance: Provenance;
 }
@@ -79,5 +99,7 @@ export interface MemoryStore {
   ): Promise<MemoryEntry>;
   saveCheckpoint(checkpoint: ContextCheckpoint): Promise<void>;
   getLatestCheckpoint(missionId: string): Promise<ContextCheckpoint | null>;
+  getCheckpoint?(checkpointId: string): Promise<ContextCheckpoint | null>;
   exportCheckpointMarkdown(checkpointId: string): Promise<string>;
+  exportCheckpointJson?(checkpointId: string): Promise<string>;
 }

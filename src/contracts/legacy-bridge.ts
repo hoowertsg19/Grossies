@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Agent as LegacyAgent, GrossieState, Task as LegacyTask } from "../domain.ts";
 import type { Provenance, TaskStatus } from "./common.ts";
-import type { CheckpointTaskSummary, ContextCheckpoint } from "./memory.ts";
+import type { CheckpointTaskSummary, CheckpointTestResult, CheckpointWorkspaceStatus, ContextCheckpoint } from "./memory.ts";
 import type { Agent, Task } from "./orchestration.ts";
 import { createStructuredError, DEFAULT_RETRY_POLICY } from "./validators.ts";
 
@@ -54,7 +54,13 @@ export function toContractTask(legacy: LegacyTask): Task {
 
 /** Construye el resumen individual de una tarea para el checkpoint sin asignar procedencia IA a salidas vacías. */
 export function summarizeCheckpointTask(
-  t: Pick<LegacyTask, "id" | "title" | "agentId" | "engine" | "output" | "error" | "createdAt" | "finishedAt"> & { status: TaskStatus }
+  t: Pick<LegacyTask, "id" | "title" | "agentId" | "engine" | "output" | "error" | "createdAt" | "finishedAt"> & {
+    status: TaskStatus;
+    dependsOn?: string[];
+    requestedModel?: string | null;
+    effectiveModel?: string | null;
+    modelVerified?: boolean;
+  }
 ): CheckpointTaskSummary {
   const trimmed = t.output.trim();
   const hasOutput = trimmed.length > 0;
@@ -70,14 +76,18 @@ export function summarizeCheckpointTask(
           sourceType: "agent",
           producerId: t.agentId,
           providerId: t.engine,
-          effectiveModel: null,
+          effectiveModel: t.effectiveModel ?? null,
           trust: "untrusted-ai-output",
           recordedAt: t.finishedAt ?? t.createdAt
         }
       : null,
     error: t.error
       ? createStructuredError({ code: "TASK_ERROR", category: "process", message: t.error, providerId: t.engine })
-      : null
+      : null,
+    ...(t.dependsOn ? { dependsOn: [...t.dependsOn] } : {}),
+    ...(t.requestedModel !== undefined ? { requestedModel: t.requestedModel } : {}),
+    ...(t.effectiveModel !== undefined ? { effectiveModel: t.effectiveModel } : {}),
+    ...(t.modelVerified !== undefined ? { modelVerified: t.modelVerified } : {})
   };
 }
 
@@ -89,7 +99,14 @@ export function summarizeCheckpointTask(
 export function buildCheckpointFromState(
   state: GrossieState,
   missionId: string,
-  options?: { baseGitSha?: string | null; headGitSha?: string | null; modifiedFiles?: string[] }
+  options?: {
+    baseGitSha?: string | null;
+    headGitSha?: string | null;
+    modifiedFiles?: string[];
+    testResults?: CheckpointTestResult[];
+    workspaceStatus?: CheckpointWorkspaceStatus | null;
+    verificationPassed?: boolean | null;
+  }
 ): ContextCheckpoint {
   const mission = state.missions.find(m => m.id === missionId);
   if (!mission) throw new Error(`Misión inexistente: ${missionId}`);
@@ -111,6 +128,12 @@ export function buildCheckpointFromState(
     ? `Supervisar tarea ${requiresAttention.status}: ${requiresAttention.title}`
     : nextPending?.title ?? "Revisar resultados de la misión";
 
+  const verificationPassed = options?.verificationPassed !== undefined
+    ? options.verificationPassed
+    : (options?.testResults && options.testResults.length > 0
+        ? options.testResults.every(r => r.passed)
+        : null);
+
   return {
     id: randomUUID(),
     schemaVersion: 1,
@@ -125,7 +148,9 @@ export function buildCheckpointFromState(
     approvedDecisions: project.memory ? [project.memory] : [],
     taskSummaries: missionTasks.map(t => summarizeCheckpointTask(t)),
     pendingTaskIds: missionTasks.filter(t => t.status === "pending").map(t => t.id),
-    verificationPassed: null,
+    verificationPassed,
+    ...(options?.testResults ? { testResults: options.testResults } : {}),
+    ...(options?.workspaceStatus !== undefined ? { workspaceStatus: options.workspaceStatus } : {}),
     nextRecommendedAction,
     provenance
   };

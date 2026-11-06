@@ -1,3 +1,5 @@
+import type { ContextCheckpoint, MemoryEntry } from "./contracts/memory.ts";
+
 export type TaskStatus = "pending" | "running" | "completed" | "failed" | "interrupted";
 export type Engine = "codex" | "opencode" | "manual";
 export type AgentRole = "director" | "scout" | "architect" | "implementer" | "reviewer";
@@ -52,6 +54,8 @@ export interface GrossieState {
   missions: Mission[];
   tasks: Task[];
   events: EventLog[];
+  memoryEntries?: MemoryEntry[];
+  checkpoints?: ContextCheckpoint[];
 }
 export const AGENTS: Agent[] = [
   { id: "astra", name: "Astra", role: "director", engine: "codex", preferredModel: null, enabled: false, visual: "violet" },

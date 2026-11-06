@@ -119,6 +119,35 @@ const server = createServer(async (req, res) => {
       });
       return send(res, 201, { id });
     }
+    const checkpointPath = route(pathname, /^\/api\/missions\/([^/]+)\/checkpoint$/);
+    if (req.method === "GET" && checkpointPath) {
+      const missionId = checkpointPath[1];
+      const cp = await store.getLatestCheckpoint(missionId);
+      if (!cp) return send(res, 404, { error: "No hay checkpoints para esta misión" });
+      return send(res, 200, cp);
+    }
+    if (req.method === "POST" && checkpointPath) {
+      await body(req);
+      const missionId = checkpointPath[1];
+      const s = store.snapshot();
+      if (!s.missions.some(m => m.id === missionId)) throw new Error("Misión inexistente");
+      const cp = await store.createCheckpointForMission(missionId);
+      return send(res, 201, cp);
+    }
+    const handoffPath = route(pathname, /^\/api\/missions\/([^/]+)\/handoff$/);
+    if (req.method === "GET" && handoffPath) {
+      const missionId = handoffPath[1];
+      const url = new URL(req.url || "/", `http://${hostname}:${port}`);
+      const format = url.searchParams.get("format") || "markdown";
+      const cp = await store.getLatestCheckpoint(missionId);
+      if (!cp) return send(res, 404, { error: "No hay checkpoints para esta misión" });
+      if (format === "json") {
+        const json = await store.exportCheckpointJson(cp.id);
+        return send(res, 200, json);
+      }
+      const md = await store.exportCheckpointMarkdown(cp.id);
+      return send(res, 200, md, "text/markdown; charset=utf-8");
+    }
     const runPath = route(pathname, /^\/api\/tasks\/([^/]+)\/run$/);
     if (req.method === "POST" && runPath) {
       await body(req);
@@ -162,17 +191,8 @@ const server = createServer(async (req, res) => {
     const promotePath = route(pathname, /^\/api\/tasks\/([^/]+)\/promote-memory$/);
     if (req.method === "POST" && promotePath) {
       await body(req);
-      await store.change(s => {
-        const t = s.tasks.find(t => t.id === promotePath[1]);
-        if (!t || t.status !== "completed" || !t.output) throw new Error("No hay resultado aprobado para incorporar");
-        const mission = s.missions.find(m => m.id === t.missionId)!;
-        const p = s.projects.find(p => p.id === mission.projectId)!;
-        const note = `\n\n[${new Date().toISOString().slice(0, 10)}] ${t.title}\n${t.output.slice(0, 1200)}`;
-        if (p.memory.length + note.length > 12000) throw new Error("Memoria demasiado grande: edítala manualmente antes de añadir contenido");
-        p.memory += note;
-        store.event(s, "memory.updated", `Hallazgo aprobado por usuario: ${t.title}`, t.id);
-      });
-      return send(res, 200, { ok: true });
+      const entry = await store.promoteTaskFinding(promotePath[1], "usuario", "architecture-decision");
+      return send(res, 200, { ok: true, memoryEntry: entry });
     }
     const retryPath = route(pathname, /^\/api\/tasks\/([^/]+)\/retry$/);
     if (req.method === "POST" && retryPath) {
