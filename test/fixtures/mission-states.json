@@ -1,0 +1,188 @@
+{
+  "healthyMissionState": {
+    "version": 1,
+    "agents": [
+      { "id": "astra", "name": "Astra", "role": "director", "engine": "codex", "preferredModel": null, "enabled": false, "visual": "violet" },
+      { "id": "luna", "name": "Luna", "role": "scout", "engine": "codex", "preferredModel": null, "enabled": true, "visual": "blue" },
+      { "id": "sol", "name": "Sol", "role": "architect", "engine": "codex", "preferredModel": null, "enabled": true, "visual": "orange" },
+      { "id": "copilot", "name": "Copilot", "role": "implementer", "engine": "opencode", "preferredModel": null, "enabled": false, "visual": "green" },
+      { "id": "qa", "name": "Verifier", "role": "reviewer", "engine": "codex", "preferredModel": null, "enabled": true, "visual": "rose" },
+      { "id": "argon", "name": "Argon", "role": "reviewer", "engine": "manual", "preferredModel": null, "enabled": false, "visual": "aqua" }
+    ],
+    "projects": [
+      {
+        "id": "proj-finanzas",
+        "name": "Finanzas Local Demo",
+        "workspace": "D:\\Grossie",
+        "memory": "Decisión aprobada: usar decimales exactos en centavos y validación estricta de esquemas.",
+        "createdAt": "2026-11-06T10:00:00.000Z"
+      }
+    ],
+    "missions": [
+      {
+        "id": "mission-fin-01",
+        "projectId": "proj-finanzas",
+        "objective": "Implementar el flujo principal de registro de ingresos y gastos con auditoría",
+        "createdAt": "2026-11-06T10:05:00.000Z"
+      }
+    ],
+    "tasks": [
+      {
+        "id": "task-fin-1",
+        "missionId": "mission-fin-01",
+        "title": "Explorar el proyecto",
+        "instructions": "Identifica módulos, rutas y riesgos en solo lectura.",
+        "agentId": "luna",
+        "engine": "codex",
+        "dependsOn": [],
+        "status": "completed",
+        "output": "Se identificaron 6 módulos en src/ y contratos en src/contracts/. Sin dependencias externas en producción.",
+        "error": null,
+        "createdAt": "2026-11-06T10:05:00.000Z",
+        "finishedAt": "2026-11-06T10:06:30.000Z"
+      },
+      {
+        "id": "task-fin-2",
+        "missionId": "mission-fin-01",
+        "title": "Diseñar la solución",
+        "instructions": "Propón diseño mínimo y contratos verificables.",
+        "agentId": "sol",
+        "engine": "codex",
+        "dependsOn": ["task-fin-1"],
+        "status": "pending",
+        "output": "",
+        "error": null,
+        "createdAt": "2026-11-06T10:05:00.000Z",
+        "finishedAt": null
+      },
+      {
+        "id": "task-fin-3",
+        "missionId": "mission-fin-01",
+        "title": "Preparar implementación con OpenCode",
+        "instructions": "Prepara propuesta de implementación en traspaso supervisado.",
+        "agentId": "copilot",
+        "engine": "manual",
+        "dependsOn": ["task-fin-2"],
+        "status": "pending",
+        "output": "",
+        "error": null,
+        "createdAt": "2026-11-06T10:05:00.000Z",
+        "finishedAt": null
+      },
+      {
+        "id": "task-fin-4",
+        "missionId": "mission-fin-01",
+        "title": "Verificar el plan y los riesgos",
+        "instructions": "Revisa la propuesta y casos de prueba.",
+        "agentId": "qa",
+        "engine": "codex",
+        "dependsOn": ["task-fin-3"],
+        "status": "pending",
+        "output": "",
+        "error": null,
+        "createdAt": "2026-11-06T10:05:00.000Z",
+        "finishedAt": null
+      }
+    ],
+    "events": [
+      {
+        "id": "ev-fin-1",
+        "at": "2026-11-06T10:05:00.000Z",
+        "kind": "mission.created",
+        "message": "Misión planificada: Implementar el flujo principal de registro de ingresos y gastos"
+      },
+      {
+        "id": "ev-fin-2",
+        "at": "2026-11-06T10:06:30.000Z",
+        "kind": "task.completed",
+        "message": "Explorar el proyecto: completed",
+        "taskId": "task-fin-1"
+      }
+    ]
+  },
+  "interruptedMissionState": {
+    "version": 1,
+    "agents": [
+      { "id": "luna", "name": "Luna", "role": "scout", "engine": "codex", "preferredModel": null, "enabled": true, "visual": "blue" },
+      { "id": "sol", "name": "Sol", "role": "architect", "engine": "codex", "preferredModel": null, "enabled": true, "visual": "orange" },
+      { "id": "copilot", "name": "Copilot", "role": "implementer", "engine": "opencode", "preferredModel": null, "enabled": false, "visual": "green" },
+      { "id": "qa", "name": "Verifier", "role": "reviewer", "engine": "codex", "preferredModel": null, "enabled": true, "visual": "rose" }
+    ],
+    "projects": [
+      {
+        "id": "proj-recovery",
+        "name": "Recovery Test Project",
+        "workspace": "D:\\Grossie",
+        "memory": "No permitir escrituras sin Git worktree aislado.",
+        "createdAt": "2026-11-06T11:00:00.000Z"
+      }
+    ],
+    "missions": [
+      {
+        "id": "mission-rec-01",
+        "projectId": "proj-recovery",
+        "objective": "Recuperar misión tras interrupción de proveedor y fallo de red",
+        "createdAt": "2026-11-06T11:05:00.000Z"
+      }
+    ],
+    "tasks": [
+      {
+        "id": "task-rec-1",
+        "missionId": "mission-rec-01",
+        "title": "Explorar el proyecto",
+        "instructions": "Analizar estructura.",
+        "agentId": "luna",
+        "engine": "codex",
+        "dependsOn": [],
+        "status": "completed",
+        "output": "Estructura analizada satisfactoriamente.",
+        "error": null,
+        "createdAt": "2026-11-06T11:05:00.000Z",
+        "finishedAt": "2026-11-06T11:06:00.000Z"
+      },
+      {
+        "id": "task-rec-2",
+        "missionId": "mission-rec-01",
+        "title": "Diseñar la solución",
+        "instructions": "Crear diseño técnico.",
+        "agentId": "sol",
+        "engine": "codex",
+        "dependsOn": ["task-rec-1"],
+        "status": "interrupted",
+        "output": "   ",
+        "error": "Proceso interrumpido; revisar antes de reintentar.",
+        "createdAt": "2026-11-06T11:06:10.000Z",
+        "finishedAt": null
+      },
+      {
+        "id": "task-rec-3",
+        "missionId": "mission-rec-01",
+        "title": "Preparar implementación con OpenCode",
+        "instructions": "Traspaso supervisado.",
+        "agentId": "copilot",
+        "engine": "manual",
+        "dependsOn": ["task-rec-2"],
+        "status": "failed",
+        "output": "Intento parcial antes de error de validación.",
+        "error": "Timeout en conexión con herramienta local",
+        "createdAt": "2026-11-06T11:07:00.000Z",
+        "finishedAt": "2026-11-06T11:08:00.000Z"
+      },
+      {
+        "id": "task-rec-4",
+        "missionId": "mission-rec-01",
+        "title": "Verificar el plan y los riesgos",
+        "instructions": "Validar riesgos.",
+        "agentId": "qa",
+        "engine": "codex",
+        "dependsOn": ["task-rec-3"],
+        "status": "pending",
+        "output": "",
+        "error": null,
+        "createdAt": "2026-11-06T11:08:00.000Z",
+        "finishedAt": null
+      }
+    ],
+    "events": []
+  }
+}

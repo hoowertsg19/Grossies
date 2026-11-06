@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: ["master", "main"]
+  pull_request:
+    branches: ["master", "main"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Typecheck & Regression Suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        node-version: ["22.x"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: "npm"
+
+      - name: Install dependencies reproducibly
+        run: npm ci
+
+      - name: Static typecheck
+        run: npm run typecheck
+
+      - name: Run unit, contract, and regression tests
+        run: npm test
+
+      - name: Check Git formatting and whitespace
+        run: git show --check HEAD

@@ -26,18 +26,19 @@
 ## Requisitos
 
 - **Windows 10/11** con Node.js **22.10+** instalado (`node --version`).
-- No hacen falta npm install, Docker, PostgreSQL ni claves API para abrir esta versión.
+- No hacen falta Docker, PostgreSQL ni claves API para abrir esta versión. Para ejecutar la validación estática de tipos (`npm run typecheck`), instala las dependencias de desarrollo locales con `npm ci` (o `npm install`).
 - Para ejecutar un agente, necesitas el comando `codex` instalado y autenticado por su mecanismo oficial en tu PC (`codex --version`, `codex login` si hace falta).
 
 ## Cómo iniciar en PowerShell
 
-1. Extrae el ZIP en una carpeta, por ejemplo: `D:\Grossie`.
+1. Extrae el ZIP o clona el repositorio en una carpeta, por ejemplo: `D:\Grossie`.
 2. Abre PowerShell y ejecuta:
 
 ```powershell
 cd D:\Grossie
 node --version
-npm test
+npm ci
+npm run check
 npm run dev
 ```
 
@@ -67,13 +68,23 @@ Vuelve a iniciar `npm run dev` y abre la misma dirección. Las misiones, la memo
 
 Cierra Grossie con `Ctrl+C` y copia **la carpeta completa `.grossie`** a una ubicación segura. Incluye información de proyectos, objetivos y posibles fragmentos de código; no la subas a GitHub. Si cambias de PC, también debes conservar los repositorios originales, pues Grossie no almacena el contenido completo de ellos.
 
-## Pruebas
+## Pruebas y Verificación de Calidad (PowerShell)
 
 ```powershell
+# Verificación estática de tipos (TypeScript estricto)
+npm run typecheck
+
+# Suite de pruebas (núcleo, contratos y regresión con fixtures deterministas)
 npm test
+
+# Verificación conjunta (typecheck + test)
+npm run check
+
+# Comprobación de formato y espacios en Git
+git show --check HEAD
 ```
 
-Las pruebas verifican el router, dependencias, persistencia de memoria, recuperación de procesos interrumpidos y traspaso de contexto. **No invocan modelos ni consumen cuota.**
+Las pruebas verifican el router, dependencias, persistencia de memoria, recuperación de procesos interrumpidos, traspaso de contexto, contratos de arquitectura y fixtures de regresión. **No invocan modelos ni consumen cuota.**
 
 ## Cómo está organizado
 
