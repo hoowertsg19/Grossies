@@ -1,26 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { createStructuredError } from "../contracts/validators.ts";
 import type { ExecutionEvent, ExecutionEventKind } from "../contracts/provider.ts";
+import { redactSecrets } from "./redaction.ts";
 
-const SECRET_PATTERNS: RegExp[] = [
-  /\bsk-[A-Za-z0-9_-]{12,}\b/g,
-  /\brk-[A-Za-z0-9_-]{12,}\b/g,
-  /\bgh[pousr]_[A-Za-z0-9_]{12,}\b/g,
-  /\bgithub_pat_[A-Za-z0-9_]{12,}\b/g,
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gi,
-  /((?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|authorization)\s*["']?\s*[:=]\s*["']?)([^\s"',}]+)/gi
-];
-
-/** Redacta claves API, tokens Bearer y secretos antes de persistir logs o emitir eventos. */
-export function redactSecrets(input: string): string {
-  if (!input) return "";
-  let out = input;
-  for (let i = 0; i < SECRET_PATTERNS.length - 1; i++) {
-    out = out.replace(SECRET_PATTERNS[i], "[REDACTED]");
-  }
-  out = out.replace(SECRET_PATTERNS[SECRET_PATTERNS.length - 1], "$1[REDACTED]");
-  return out;
-}
+export { redactSecrets } from "./redaction.ts";
 
 export interface CodexParseContext {
   runId: string;

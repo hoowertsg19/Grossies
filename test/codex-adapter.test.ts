@@ -2,16 +2,18 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn as nodeSpawn, type ChildProcess, type spawn } from "node:child_process";
 import type { ExecutionEvent, ExecutionInput } from "../src/contracts/index.ts";
-import { CodexAdapter } from "../src/adapters/codex.ts";
+import { CodexAdapter, SAFE_MODEL_ID } from "../src/adapters/codex.ts";
+import { resolveCodexCommand, resolveShimEntrypoint } from "../src/adapters/command-resolver.ts";
 import { buildSafeCodexEnv, validateProjectWorkspace } from "../src/adapters/process-utils.ts";
+import { redactDeep, redactSecrets } from "../src/adapters/redaction.ts";
 import { Store } from "../src/store.ts";
 import { planMission, canStart } from "../src/planner.ts";
-import { executeCodex } from "../src/runner.ts";
+import { cancelTask, executeCodex, isRunning } from "../src/runner.ts";
 
 interface FakeChild extends EventEmitter {
   pid: number;
@@ -59,23 +61,103 @@ function makeInput(workspace: string, overrides: Partial<ExecutionInput> = {}): 
   };
 }
 
-test("1. CLI inexistente reporta installed: false y authenticated: null", async () => {
-  const fakeSpawn = (() => {
-    const child = createFakeChild();
-    setImmediate(() => {
-      const err: NodeJS.ErrnoException = new Error("spawn codex ENOENT");
-      err.code = "ENOENT";
-      child.emit("error", err);
-      child.emit("close", null, null);
-    });
-    return child as unknown as ChildProcess;
-  }) as unknown as typeof spawn;
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
 
-  const adapter = new CodexAdapter({ spawnFn: fakeSpawn });
-  const health = await adapter.health();
-  assert.equal(health.installed, false);
-  assert.equal(health.authenticated, null);
-  assert.equal(health.version, null);
+async function waitForPidExit(pid: number, timeoutMs = 4_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise(r => setTimeout(r, 40));
+  }
+  return !isPidAlive(pid);
+}
+
+test("M-1. Distingue CLI ausente (missing), bloqueada (blocked), shim inválido (unsupported) y ejecutable", async () => {
+  // 1a. Ausente en PATH
+  const missingAdapter = new CodexAdapter({
+    commandResolver: async () => ({
+      state: "missing",
+      command: null,
+      prefixArgs: [],
+      locatedAt: null,
+      reason: "Codex CLI no localizada en PATH"
+    })
+  });
+  const missingHealth = await missingAdapter.health();
+  assert.equal(missingHealth.installed, false);
+  assert.equal(missingHealth.authenticated, null);
+  assert.equal(missingHealth.cliState, "missing");
+
+  // 1b. Localizada en PATH pero bloqueada por EPERM/EACCES al leer el shim
+  const blockedResolved = await resolveCodexCommand(
+    { PATH: "C:\\fake\\bin" },
+    "win32",
+    {
+      isFile: async p => p.endsWith("codex.cmd"),
+      readFile: async () => {
+        const err: NodeJS.ErrnoException = new Error("EPERM: operation not permitted");
+        err.code = "EPERM";
+        throw err;
+      },
+      access: async () => {},
+      realpath: async p => p
+    }
+  );
+  assert.equal(blockedResolved.state, "blocked");
+  assert.equal(blockedResolved.command, null);
+
+  const blockedAdapter = new CodexAdapter({ commandResolver: async () => blockedResolved });
+  const blockedHealth = await blockedAdapter.health();
+  assert.equal(blockedHealth.installed, true);
+  assert.equal(blockedHealth.authenticated, null);
+  assert.equal(blockedHealth.cliState, "blocked");
+
+  // 1c. Shim que intenta apuntar fuera de su directorio es rechazado como unsupported
+  const escapeShim = await resolveShimEntrypoint("C:\\fake\\bin\\codex.cmd", {
+    isFile: async () => true,
+    readFile: async () => '@IF EXIST "%~dp0\\node.exe" "%~dp0\\..\\..\\evil.js" %*\r\n',
+    access: async () => {},
+    realpath: async p => p
+  });
+  assert.equal(escapeShim.state, "unsupported");
+  assert.equal(escapeShim.command, null);
+
+  // 1d. Shim npm válido resuelve entrypoint JS con process.execPath y shell: false
+  const validShim = await resolveShimEntrypoint("C:\\fake\\bin\\codex.cmd", {
+    isFile: async () => true,
+    readFile: async () => '"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+    access: async () => {},
+    realpath: async p => p
+  });
+  assert.equal(validShim.state, "executable");
+  assert.equal(validShim.command, process.execPath);
+  assert.deepEqual(validShim.prefixArgs, ["C:\\fake\\bin\\node_modules\\@openai\\codex\\bin\\codex.js"]);
+
+  // 1e. Verificación real en el host actual sin emitir DEP0190
+  let dep0190Emitted = false;
+  const onWarning = (w: Error & { code?: string }) => {
+    if (w.code === "DEP0190") dep0190Emitted = true;
+  };
+  process.on("warning", onWarning);
+  try {
+    const hostAdapter = new CodexAdapter();
+    const hostHealth = await hostAdapter.health();
+    assert.equal(dep0190Emitted, false, "No debe emitirse [DEP0190] DeprecationWarning");
+    assert.ok(["missing", "blocked", "unsupported", "executable"].includes(hostHealth.cliState ?? ""));
+    if (hostHealth.cliState === "blocked") {
+      assert.equal(hostHealth.installed, true);
+      assert.equal(hostHealth.authenticated, null);
+    }
+  } finally {
+    process.off("warning", onWarning);
+  }
 });
 
 test("2. Autenticación no disponible separa installed: true de authenticated: false", async () => {
@@ -99,13 +181,112 @@ test("2. Autenticación no disponible separa installed: true de authenticated: f
   const health = await adapter.health();
   assert.equal(health.installed, true);
   assert.equal(health.authenticated, false);
+  assert.equal(health.cliState, "executable");
   assert.equal(health.version, "codex-cli 0.42.0");
   assert.match(health.message, /codex login/);
 });
 
-test("3, 4 y 8. Ejecución exitosa simulada con JSONL malformado, redacción de secretos y filtrado de env", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "grossie-codex-ok-"));
+test("M-2. Validación segura de rutas con fs.realpath() rechaza junctions/symlinks hacia rutas protegidas", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "grossie-realpath-"));
   try {
+    // Ruta inexistente (p. ej. estado heredado D:\Grossies\Grossie)
+    const missingWs = await validateProjectWorkspace(join(dir, "no-existe"));
+    assert.equal(missingWs.valid, false);
+
+    // Directorio de credenciales oculto (.ssh)
+    const sshDir = join(dir, ".ssh");
+    await mkdir(sshDir, { recursive: true });
+    const sshCheck = await validateProjectWorkspace(sshDir);
+    assert.equal(sshCheck.valid, false);
+
+    // Junction/symlink que aparenta ser un proyecto inocente pero apunta a .ssh
+    const linkToSsh = join(dir, "innocent-link-ssh");
+    await symlink(sshDir, linkToSsh, "junction");
+    const linkSshCheck = await validateProjectWorkspace(linkToSsh);
+    assert.equal(linkSshCheck.valid, false);
+    assert.match(linkSshCheck.reason ?? "", /credenciales|sensible/i);
+
+    if (process.platform === "win32") {
+      const linkToWin = join(dir, "innocent-link-windows");
+      await symlink("C:\\Windows\\System32", linkToWin, "junction");
+      const linkWinCheck = await validateProjectWorkspace(linkToWin);
+      assert.equal(linkWinCheck.valid, false);
+      assert.match(linkWinCheck.reason ?? "", /sistema/i);
+    }
+
+    // Junction hacia un directorio válido sí se permite y devuelve la ruta canónica real
+    const realProjectDir = join(dir, "real-project");
+    const linkToProject = join(dir, "project-junction");
+    await mkdir(realProjectDir, { recursive: true });
+    await symlink(realProjectDir, linkToProject, "junction");
+    const validCheck = await validateProjectWorkspace(linkToProject);
+    assert.equal(validCheck.valid, true);
+    assert.equal(validCheck.resolvedPath.toLowerCase(), realProjectDir.toLowerCase());
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("M-3, M-4 y m-1. Bloqueo de modelos con prefijo '-', filtrado de entorno y redacción profunda (incluyendo JSON escapado)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "grossie-codex-sec-"));
+  try {
+    assert.equal(SAFE_MODEL_ID.test("gpt-5-codex"), true);
+    assert.equal(SAFE_MODEL_ID.test("--dangerously-bypass-approvals-and-sandbox"), false);
+    assert.equal(SAFE_MODEL_ID.test("-o=evil"), false);
+
+    // Intento de inyección de flag vía requestedModel no debe llegar a invocar spawn
+    let spawnCalled = false;
+    const neverSpawn = (() => {
+      spawnCalled = true;
+      return createFakeChild() as unknown as ChildProcess;
+    }) as unknown as typeof spawn;
+
+    const flagAdapter = new CodexAdapter({ spawnFn: neverSpawn });
+    const flagEvents: ExecutionEvent[] = [];
+    for await (const ev of flagAdapter.execute(makeInput(dir, { requestedModel: "--model-injection" }))) {
+      flagEvents.push(ev);
+    }
+    assert.equal(spawnCalled, false);
+    assert.equal(flagEvents[0]?.kind, "run.failed");
+    assert.equal(flagEvents[0]?.error?.code, "EINVALID_MODEL");
+
+    // Filtrado de entorno por defecto vs opt-in explícito
+    const pollutedEnv: NodeJS.ProcessEnv = {
+      Path: process.env.PATH,
+      SystemDrive: "C:",
+      ProgramData: "C:\\ProgramData",
+      CODEX_HOME: "C:\\Users\\test\\.codex",
+      OPENAI_API_KEY: "sk-proj-do-not-leak-999999999999",
+      CODEX_API_KEY: "sk-codex-do-not-leak-888888888888",
+      GITHUB_TOKEN: "ghp_secretToken999999999999",
+      DATABASE_URL: "postgres://user:pass@localhost/db"
+    };
+    const defaultSafeEnv = buildSafeCodexEnv(pollutedEnv);
+    assert.equal(defaultSafeEnv.OPENAI_API_KEY, undefined);
+    assert.equal(defaultSafeEnv.CODEX_API_KEY, undefined);
+    assert.equal(defaultSafeEnv.GITHUB_TOKEN, undefined);
+    assert.equal(defaultSafeEnv.DATABASE_URL, undefined);
+    assert.equal(defaultSafeEnv.SystemDrive, "C:");
+    assert.equal(defaultSafeEnv.CODEX_HOME, "C:\\Users\\test\\.codex");
+
+    const optInEnv = buildSafeCodexEnv(pollutedEnv, { allowCodexCredentialEnv: true });
+    assert.equal(optInEnv.OPENAI_API_KEY, "sk-proj-do-not-leak-999999999999");
+    assert.equal(optInEnv.CODEX_API_KEY, "sk-codex-do-not-leak-888888888888");
+    assert.equal(optInEnv.GITHUB_TOKEN, undefined);
+
+    // Redacción profunda incluyendo comillas escapadas en JSON serializado
+    const escapedJsonLine = '{"type":"item.completed","item":{"type":"agent_message","text":"Config: {\\"api_key\\":\\"super_secret_escaped_123456\\",\\"token\\":\\"sk-abcdef1234567890\\"}"}}';
+    assert.doesNotMatch(redactSecrets(escapedJsonLine), /super_secret_escaped_123456/);
+    assert.doesNotMatch(redactSecrets(escapedJsonLine), /sk-abcdef1234567890/);
+
+    const nestedObj = redactDeep({
+      msg: "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+      nested: { raw: '{\\"password\\":\\"my_hunter2_password\\"}' }
+    });
+    assert.doesNotMatch(nestedObj.msg, /eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9/);
+    assert.doesNotMatch(nestedObj.nested.raw, /my_hunter2_password/);
+
+    // Ejecución simulada completa verificando que eventos y logs estén redactados
     let capturedEnv: NodeJS.ProcessEnv | undefined;
     const fakeSpawn = ((_cmd: string, _args: readonly string[], opts: { env?: NodeJS.ProcessEnv }) => {
       capturedEnv = opts.env;
@@ -114,7 +295,7 @@ test("3, 4 y 8. Ejecución exitosa simulada con JSONL malformado, redacción de 
         child.stdout.write('{"type":"thread.started","model":"gpt-5-codex"}\n');
         child.stdout.write('línea corrupta no JSON con token sk-secret1234567890abcdef\n');
         child.stdout.write('{"type":"item.completed","item":{"type":"command_execution","command":"git status"}}\n');
-        child.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"Hallazgo con api_key=super_secret_val y Bearer eyJhbGciOiJIUzI1NiJ9"}}\n');
+        child.stdout.write(`${escapedJsonLine}\n`);
         child.stdout.write('{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":50,"total_tokens":150}}\n');
         child.exitCode = 0;
         child.emit("close", 0, null);
@@ -122,24 +303,7 @@ test("3, 4 y 8. Ejecución exitosa simulada con JSONL malformado, redacción de 
       return child as unknown as ChildProcess;
     }) as unknown as typeof spawn;
 
-    const pollutedEnv: NodeJS.ProcessEnv = {
-      PATH: process.env.PATH,
-      USERPROFILE: process.env.USERPROFILE,
-      OPENAI_API_KEY: "sk-proj-do-not-leak-999999999999",
-      GITHUB_TOKEN: "ghp_secretToken999999999999",
-      DATABASE_URL: "postgres://user:pass@localhost/db"
-    };
-    const safeEnv = buildSafeCodexEnv(pollutedEnv);
-    assert.equal(safeEnv.OPENAI_API_KEY, undefined);
-    assert.equal(safeEnv.GITHUB_TOKEN, undefined);
-    assert.equal(safeEnv.DATABASE_URL, undefined);
-
-    const adapter = new CodexAdapter({
-      logDir: dir,
-      env: pollutedEnv,
-      spawnFn: fakeSpawn
-    });
-
+    const adapter = new CodexAdapter({ logDir: dir, env: pollutedEnv, spawnFn: fakeSpawn });
     const events: ExecutionEvent[] = [];
     for await (const ev of adapter.execute(makeInput(dir))) {
       events.push(ev);
@@ -151,20 +315,19 @@ test("3, 4 y 8. Ejecución exitosa simulada con JSONL malformado, redacción de 
     assert.equal(completed.effectiveModel, "gpt-5-codex");
     assert.equal(completed.modelVerified, true);
     assert.equal(completed.tokensUsed?.total, 150);
-    assert.doesNotMatch(completed.finalOutput ?? "", /super_secret_val/);
-    assert.doesNotMatch(completed.finalOutput ?? "", /eyJhbGciOiJIUzI1NiJ9/);
+    assert.doesNotMatch(completed.finalOutput ?? "", /super_secret_escaped_123456/);
+    assert.doesNotMatch(completed.finalOutput ?? "", /sk-abcdef1234567890/);
     assert.match(completed.finalOutput ?? "", /\[REDACTED\]/);
 
     const logContent = await readFile(join(dir, "task-test-1.jsonl"), "utf8");
     assert.doesNotMatch(logContent, /sk-secret1234567890abcdef/);
-    assert.doesNotMatch(logContent, /super_secret_val/);
-    assert.match(logContent, /\[REDACTED\]/);
+    assert.doesNotMatch(logContent, /super_secret_escaped_123456/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("5. Fallo de proceso devuelve run.failed con StructuredError", async () => {
+test("5. Fallo de proceso devuelve run.failed con StructuredError redactado", async () => {
   const dir = await mkdtemp(join(tmpdir(), "grossie-codex-fail-"));
   try {
     const fakeSpawn = (() => {
@@ -194,86 +357,97 @@ test("5. Fallo de proceso devuelve run.failed con StructuredError", async () => 
   }
 });
 
-test("6 y 7. Timeout y cancelación terminan el árbol de procesos en Windows (taskkill /T /F)", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "grossie-codex-kill-"));
+test("M-5. Procesos sintéticos REALES: timeout mata proceso hijo y nieto en Windows, cancelación idempotente y abandono temprano del stream", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "grossie-real-proc-"));
+  const scriptPath = join(dir, "synthetic-codex.mjs");
+  // Script Node real que lanza un proceso nieto y espera indefinidamente hasta ser terminado
+  const scriptCode = `
+import { spawn } from "node:child_process";
+const grandChild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
+console.log(JSON.stringify({ type: "thread.started", model: "gpt-5-codex" }));
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "GRANDCHILD_PID=" + grandChild.pid } }));
+setInterval(() => {}, 1000);
+`;
+  await writeFile(scriptPath, scriptCode, "utf8");
+
+  const realResolver = async () => ({
+    state: "executable" as const,
+    command: process.execPath,
+    prefixArgs: [scriptPath],
+    locatedAt: scriptPath,
+    reason: "Proceso sintético real para prueba"
+  });
+
   try {
-    const taskkillCalls: { cmd: string; args: readonly string[] }[] = [];
-
-    const killerSpawn = ((cmd: string, args: readonly string[]) => {
-      taskkillCalls.push({ cmd, args });
-      const killer = createFakeChild(9999);
-      setImmediate(() => {
-        killer.exitCode = 0;
-        killer.emit("close", 0, null);
-      });
-      return killer as unknown as ChildProcess;
-    }) as unknown as typeof spawn;
-
-    // Caso A: Timeout
-    const timeoutSpawn = (() => {
-      const child = createFakeChild(5555);
-      // No cierra por sí solo hasta que kill() sea invocado
-      return child as unknown as ChildProcess;
-    }) as unknown as typeof spawn;
-
-    const adapterTimeout = new CodexAdapter({
-      platform: "win32",
-      spawnFn: timeoutSpawn,
-      killerSpawnFn: killerSpawn
-    });
-
+    // Caso A: Timeout real termina proceso hijo y proceso nieto (árbol completo)
+    const adapterTimeout = new CodexAdapter({ commandResolver: realResolver });
+    let grandChildPid = 0;
     const timeoutEvents: ExecutionEvent[] = [];
-    for await (const ev of adapterTimeout.execute(makeInput(dir, { runId: "run-timeout", timeoutMs: 40 }))) {
+
+    for await (const ev of adapterTimeout.execute(makeInput(dir, { runId: "real-timeout-1", timeoutMs: 350 }))) {
       timeoutEvents.push(ev);
+      const match = (ev.finalOutput ?? ev.message).match(/GRANDCHILD_PID=(\d+)/);
+      if (match) grandChildPid = Number(match[1]);
     }
-    const timedOutEv = timeoutEvents.find(e => e.kind === "run.failed");
-    assert.ok(timedOutEv);
-    assert.equal(timedOutEv.error?.code, "ETIMEDOUT");
-    assert.equal(timedOutEv.error?.category, "timeout");
-    assert.equal(taskkillCalls.length, 1);
-    assert.equal(taskkillCalls[0].cmd, "taskkill.exe");
-    assert.deepEqual(taskkillCalls[0].args, ["/PID", "5555", "/T", "/F"]);
 
-    // Caso B: Cancelación por AbortSignal
-    const cancelSpawn = (() => {
-      const child = createFakeChild(7777);
-      return child as unknown as ChildProcess;
-    }) as unknown as typeof spawn;
+    assert.equal(adapterTimeout.activeRunCount, 0);
+    const failedEv = timeoutEvents.find(e => e.kind === "run.failed");
+    assert.ok(failedEv, "Debe emitir evento run.failed tras timeout");
+    assert.equal(failedEv.error?.code, "ETIMEDOUT");
+    assert.ok(grandChildPid > 0, "Debe haber capturado el PID del proceso nieto");
+    const grandChildExited = await waitForPidExit(grandChildPid);
+    assert.equal(grandChildExited, true, "El proceso nieto debe haber sido terminado por taskkill /T /F");
 
-    const adapterCancel = new CodexAdapter({
-      platform: "win32",
-      spawnFn: cancelSpawn,
-      killerSpawnFn: killerSpawn
-    });
-
-    const controller = new AbortController();
-    setTimeout(() => controller.abort(), 30);
-
+    // Caso B: Cancelación idempotente sobre proceso sintético real
+    const adapterCancel = new CodexAdapter({ commandResolver: realResolver });
     const cancelEvents: ExecutionEvent[] = [];
-    for await (const ev of adapterCancel.execute(makeInput(dir, { runId: "run-cancel", timeoutMs: 5_000 }), controller.signal)) {
+    let cancelGrandChildPid = 0;
+
+    for await (const ev of adapterCancel.execute(makeInput(dir, { runId: "real-cancel-1", timeoutMs: 10_000 }))) {
       cancelEvents.push(ev);
+      const match = (ev.finalOutput ?? ev.message).match(/GRANDCHILD_PID=(\d+)/);
+      if (match) {
+        cancelGrandChildPid = Number(match[1]);
+        // Llamadas concurrentes e idempotentes a cancel()
+        await Promise.all([
+          adapterCancel.cancel("real-cancel-1", "Cancelación de prueba"),
+          adapterCancel.cancel("real-cancel-1", "Segunda llamada idempotente"),
+          adapterCancel.cancel("run-inexistente", "No-op seguro")
+        ]);
+      }
     }
+
+    assert.equal(adapterCancel.activeRunCount, 0);
     const cancelledEv = cancelEvents.find(e => e.kind === "run.cancelled");
-    assert.ok(cancelledEv);
+    assert.ok(cancelledEv, "Debe emitir run.cancelled");
     assert.equal(cancelledEv.error?.code, "ECANCELLED");
-    assert.equal(taskkillCalls.length, 2);
-    assert.deepEqual(taskkillCalls[1].args, ["/PID", "7777", "/T", "/F"]);
+    assert.ok(cancelGrandChildPid > 0);
+    assert.equal(await waitForPidExit(cancelGrandChildPid), true);
+
+    // Caso C: El consumidor rompe el for-await tempranamente (break) -> finally limpia el proceso real
+    const adapterBreak = new CodexAdapter({ commandResolver: realResolver });
+    let breakGrandChildPid = 0;
+    for await (const ev of adapterBreak.execute(makeInput(dir, { runId: "real-break-1", timeoutMs: 10_000 }))) {
+      const match = (ev.finalOutput ?? ev.message).match(/GRANDCHILD_PID=(\d+)/);
+      if (match) {
+        breakGrandChildPid = Number(match[1]);
+        break;
+      }
+    }
+    assert.equal(adapterBreak.activeRunCount, 0, "No deben quedar ejecuciones activas tras break del consumidor");
+    assert.ok(breakGrandChildPid > 0);
+    assert.equal(await waitForPidExit(breakGrandChildPid), true, "El proceso nieto debe morir cuando el consumidor cierra el iterable");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("9 y 10. Modelo efectivo desconocido (null) e integración completa con runner y Store", async () => {
+test("9, 10 y m-2. Modelo efectivo nulo, integración con runner/Store y cancelación sin condición de carrera", async () => {
   const dir = await mkdtemp(join(tmpdir(), "grossie-codex-runner-"));
   try {
-    // Validación de ruta inexistente (p. ej. estado heredado D:\Grossies\Grossie)
-    const badWs = await validateProjectWorkspace(join(dir, "carpeta-que-no-existe"));
-    assert.equal(badWs.valid, false);
-
     const fakeSpawn = (() => {
       const child = createFakeChild(8888);
       setImmediate(() => {
-        // Evento sin campo model para verificar que effectiveModel queda en null y modelVerified en false
         child.stdout.write('{"type":"thread.started"}\n');
         child.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"Análisis de arquitectura finalizado sin especificar modelo."}}\n');
         child.exitCode = 0;
@@ -309,14 +483,37 @@ test("9 y 10. Modelo efectivo desconocido (null) e integración completa con run
     assert.equal(t1.status, "completed");
     assert.match(t1.output, /Análisis de arquitectura finalizado/);
     assert.equal(t1.error, null);
-    // La segunda tarea ahora está desbloqueada y lista para iniciar
     assert.equal(canStart(t2, snap.tasks), true);
+
+    // Prueba de condición de carrera (m-2): cancelar inmediatamente tras lanzar executeCodex (antes de que store.change resuelva)
+    let raceTaskId = "";
+    await store.change(s => {
+      s.missions.push({
+        id: "m-race-1",
+        projectId: "grossie",
+        objective: "Validar cancelación inmediata sin carrera en runner",
+        createdAt: new Date().toISOString()
+      });
+      const tasks = planMission("m-race-1", "Validar cancelación inmediata sin carrera en runner");
+      raceTaskId = tasks[0].id;
+      s.tasks.push(...tasks);
+    });
+
+    const runPromise = executeCodex(store, raceTaskId, adapter);
+    assert.equal(isRunning(raceTaskId), true, "La tarea debe quedar registrada en liveRuns inmediatamente");
+    const cancelledImmediately = await cancelTask(raceTaskId, "Cancelación inmediata antes de spawn");
+    assert.equal(cancelledImmediately, true);
+    await runPromise;
+
+    const raceTask = store.snapshot().tasks.find(t => t.id === raceTaskId)!;
+    assert.equal(raceTask.status, "interrupted");
+    assert.equal(isRunning(raceTaskId), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("10b. Compatibilidad con endpoints HTTP existentes (/api/state, /api/providers, /api/missions)", async () => {
+test("10b. Compatibilidad con endpoints HTTP existentes y validación de workspace en POST /api/projects", async () => {
   const dir = await mkdtemp(join(tmpdir(), "grossie-http-compat-"));
   const port = "3456";
   const serverProc = nodeSpawn(
@@ -327,6 +524,9 @@ test("10b. Compatibilidad con endpoints HTTP existentes (/api/state, /api/provid
       stdio: ["ignore", "pipe", "pipe"]
     }
   );
+
+  let stderrOutput = "";
+  serverProc.stderr.on("data", chunk => { stderrOutput += chunk.toString(); });
 
   try {
     await new Promise<void>((resolveReady, rejectReady) => {
@@ -353,12 +553,26 @@ test("10b. Compatibilidad con endpoints HTTP existentes (/api/state, /api/provid
     const provRes = await fetch(`${baseUrl}/api/providers`);
     assert.equal(provRes.status, 200);
     const provJson = (await provRes.json()) as {
-      codex: { installed: string; installedBool: boolean; authenticated: boolean | null; quota: null; quotaSource: string };
+      codex: { installed: string; installedBool: boolean; cliState: string | null; authenticated: boolean | null; quota: null; quotaSource: string };
     };
     assert.equal(typeof provJson.codex.installed, "string");
     assert.equal(typeof provJson.codex.installedBool, "boolean");
     assert.equal(provJson.codex.quota, null);
     assert.equal(provJson.codex.quotaSource, "unavailable");
+    assert.doesNotMatch(stderrOutput, /DEP0190/, "El servidor no debe emitir [DEP0190] al consultar /api/providers");
+
+    // POST /api/projects debe rechazar rutas de sistema o junctions a directorios sensibles
+    const sshDir = join(dir, ".ssh");
+    const sshJunction = join(dir, "proyecto-trampa");
+    await mkdir(sshDir, { recursive: true });
+    await symlink(sshDir, sshJunction, "junction");
+
+    const badProjRes = await fetch(`${baseUrl}/api/projects`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Proyecto Trampa", workspace: sshJunction })
+    });
+    assert.equal(badProjRes.status, 400);
 
     const missionRes = await fetch(`${baseUrl}/api/missions`, {
       method: "POST",

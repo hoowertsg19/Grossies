@@ -65,7 +65,9 @@ export interface ModelRegistry {
 }
 
 /**
- * Estado de salud separado en instalación binaria/SDK y autenticación efectiva.
+ * Estado de salud separado en localización, ejecutabilidad y autenticación efectiva.
+ * `cliState` (opcional, aditivo) distingue: ausente, localizado pero bloqueado por permisos,
+ * localizado sin vía de ejecución segura, o ejecutable.
  */
 export interface ProviderHealth {
   providerId: ProviderId;
@@ -74,6 +76,7 @@ export interface ProviderHealth {
   version: string | null;
   message: string;
   checkedAt: string;
+  cliState?: "missing" | "blocked" | "unsupported" | "executable";
 }
 
 export interface ProviderCapabilities {

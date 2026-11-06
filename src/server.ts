@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -8,7 +8,8 @@ import { Store } from "./store.ts";
 import { planMission, canStart } from "./planner.ts";
 import { cancelTask, executeCodex, isRunning } from "./runner.ts";
 import { CodexAdapter } from "./adapters/codex.ts";
-import { buildSafeCodexEnv, terminateProcessTree } from "./adapters/process-utils.ts";
+import { resolveCliCommand } from "./adapters/command-resolver.ts";
+import { buildSafeCodexEnv, terminateProcessTree, validateProjectWorkspace } from "./adapters/process-utils.ts";
 
 const here = fileURLToPath(new URL("..", import.meta.url));
 const root = resolve(here);
@@ -36,19 +37,21 @@ async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
 const route = (path: string, pattern: RegExp) => path.match(pattern);
 
 async function probe(cmd: string): Promise<string> {
-  return await new Promise(resolve => {
-    const name = process.platform === "win32" ? `${cmd}.cmd` : cmd;
-    const child = spawn(name, ["--version"], {
+  const resolved = await resolveCliCommand(cmd, process.env);
+  if (resolved.state === "missing") return "no_detectado";
+  if (resolved.state !== "executable" || !resolved.command) return "instalado";
+  return await new Promise(resolveProbe => {
+    const child = spawn(resolved.command as string, [...resolved.prefixArgs, "--version"], {
       windowsHide: true,
-      shell: process.platform === "win32",
+      shell: false,
       env: buildSafeCodexEnv(process.env),
       stdio: ["ignore", "pipe", "pipe"]
     });
     let data = "";
     const timer = setTimeout(() => { void terminateProcessTree(child); }, 6000);
     child.stdout.on("data", b => { data += b.toString().slice(0, 200); });
-    child.on("error", () => { clearTimeout(timer); resolve("no_detectado"); });
-    child.on("close", code => { clearTimeout(timer); resolve(code === 0 ? data.trim().slice(0, 100) || "instalado" : "no_detectado"); });
+    child.on("error", () => { clearTimeout(timer); resolveProbe("instalado"); });
+    child.on("close", code => { clearTimeout(timer); resolveProbe(code === 0 ? data.trim().slice(0, 100) || "instalado" : "instalado"); });
   });
 }
 
@@ -68,6 +71,7 @@ const server = createServer(async (req, res) => {
         codex: {
           installed: codexHealth.installed ? (codexHealth.version || "instalado") : "no_detectado",
           installedBool: codexHealth.installed,
+          cliState: codexHealth.cliState ?? null,
           authenticated: codexHealth.authenticated,
           message: codexHealth.message,
           quota: codexQuota.remaining,
@@ -80,9 +84,11 @@ const server = createServer(async (req, res) => {
     if (req.method === "POST" && pathname === "/api/projects") {
       const data = await body(req);
       const name = String(data.name || "").trim();
-      const workspace = resolve(String(data.workspace || "").trim());
-      if (name.length < 2 || name.length > 80 || !data.workspace || String(data.workspace).length > 500) throw new Error("Indica nombre y ruta local válida");
-      if (!(await stat(workspace)).isDirectory()) throw new Error("La ruta debe ser un directorio existente");
+      const rawWorkspace = String(data.workspace || "").trim();
+      if (name.length < 2 || name.length > 80 || !rawWorkspace || rawWorkspace.length > 500) throw new Error("Indica nombre y ruta local válida");
+      const wsCheck = await validateProjectWorkspace(rawWorkspace);
+      if (!wsCheck.valid) throw new Error(wsCheck.reason || "Ruta de workspace no permitida");
+      const workspace = wsCheck.resolvedPath;
       const id = randomUUID();
       await store.change(s => { s.projects.push({ id, name, workspace, memory: "", createdAt: new Date().toISOString() }); store.event(s, "project.created", `Proyecto: ${name}`); });
       return send(res, 201, { id });

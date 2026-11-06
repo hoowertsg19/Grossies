@@ -32,34 +32,43 @@ export async function executeCodex(
   taskId: string,
   customAdapter?: ProviderAdapter
 ): Promise<void> {
-  let task!: Task;
-  let prompt = "";
-  let workspace = "";
-  let projectId = "";
-
-  await store.change(s => {
-    const found = s.tasks.find(t => t.id === taskId);
-    if (!found || found.engine !== "codex" || !canStart(found, s.tasks)) {
-      throw new Error("Tarea no habilitada para ejecución en Codex");
-    }
-    const mission = s.missions.find(m => m.id === found.missionId);
-    const project = s.projects.find(p => p.id === mission?.projectId);
-    if (!mission || !project) {
-      throw new Error("Proyecto o misión inexistente");
-    }
-    task = structuredClone(found);
-    projectId = project.id;
-    workspace = project.workspace;
-    prompt = buildContext(s, found);
-    found.status = "running";
-    found.error = null;
-    store.event(s, "task.started", `Codex inició análisis en solo lectura: ${found.title}`, found.id);
-  });
+  if (liveRuns.has(taskId)) {
+    throw new Error("La tarea ya está en ejecución");
+  }
 
   const adapter = customAdapter ?? new CodexAdapter({ logDir: join(store.home, "logs") });
   const runId = randomUUID();
   const controller = new AbortController();
   liveRuns.set(taskId, { runId, controller, adapter });
+
+  let task!: Task;
+  let prompt = "";
+  let workspace = "";
+  let projectId = "";
+
+  try {
+    await store.change(s => {
+      const found = s.tasks.find(t => t.id === taskId);
+      if (!found || found.engine !== "codex" || !canStart(found, s.tasks)) {
+        throw new Error("Tarea no habilitada para ejecución en Codex");
+      }
+      const mission = s.missions.find(m => m.id === found.missionId);
+      const project = s.projects.find(p => p.id === mission?.projectId);
+      if (!mission || !project) {
+        throw new Error("Proyecto o misión inexistente");
+      }
+      task = structuredClone(found);
+      projectId = project.id;
+      workspace = project.workspace;
+      prompt = buildContext(s, found);
+      found.status = "running";
+      found.error = null;
+      store.event(s, "task.started", `Codex inició análisis en solo lectura: ${found.title}`, found.id);
+    });
+  } catch (err) {
+    liveRuns.delete(taskId);
+    throw err;
+  }
 
   let finalOutput = "";
   let finalStatus: Task["status"] = "failed";
