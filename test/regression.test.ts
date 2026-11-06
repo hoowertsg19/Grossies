@@ -16,6 +16,7 @@ import {
   toContractTask,
   type ExecutionEvent
 } from "../src/contracts/index.ts";
+import { parseCodexJsonlLine } from "../src/adapters/codex-jsonl.ts";
 
 const fixturesDir = fileURLToPath(new URL("./fixtures", import.meta.url));
 
@@ -86,23 +87,24 @@ test("fixture execution-events.jsonl tolera líneas malformadas y extrae modelo 
   const lines = raw.split(/\r?\n/).filter(Boolean);
 
   const validEvents: ExecutionEvent[] = [];
-  let ignoredLines = 0;
+  let ignoredOrMalformed = 0;
 
   for (const line of lines) {
-    try {
-      const parsed = JSON.parse(line) as Partial<ExecutionEvent>;
-      if (parsed && typeof parsed === "object" && typeof parsed.kind === "string" && typeof parsed.runId === "string") {
-        validEvents.push(parsed as ExecutionEvent);
-      } else {
-        ignoredLines++;
-      }
-    } catch {
-      ignoredLines++;
+    const parsed = parseCodexJsonlLine(line, {
+      runId: "run-fixture-100",
+      taskId: "task-fin-1",
+      missionId: "mission-fin-01",
+      requestedModel: null
+    });
+    if (parsed.status === "event" && parsed.event) {
+      validEvents.push(parsed.event);
+    } else {
+      ignoredOrMalformed++;
     }
   }
 
   assert.equal(validEvents.length, 3);
-  assert.equal(ignoredLines, 2);
+  assert.equal(ignoredOrMalformed, 2);
   assert.equal(validEvents[0].kind, "run.started");
   assert.equal(validEvents[0].effectiveModel, null);
   assert.equal(validEvents[0].modelVerified, false);

@@ -6,7 +6,9 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Store } from "./store.ts";
 import { planMission, canStart } from "./planner.ts";
-import { executeCodex, isRunning } from "./runner.ts";
+import { cancelTask, executeCodex, isRunning } from "./runner.ts";
+import { CodexAdapter } from "./adapters/codex.ts";
+import { buildSafeCodexEnv, terminateProcessTree } from "./adapters/process-utils.ts";
 
 const here = fileURLToPath(new URL("..", import.meta.url));
 const root = resolve(here);
@@ -14,6 +16,7 @@ const port = Number(process.env.GROSSIE_PORT || 3434);
 const hostname = "127.0.0.1"; // No exponer el prototipo en la red
 const home = resolve(process.env.GROSSIE_HOME || join(root, ".grossie"));
 const store = new Store(home, root);
+const codexAdapter = new CodexAdapter({ logDir: join(home, "logs") });
 const launchInProgress = new Set<string>();
 await store.init();
 
@@ -35,9 +38,14 @@ const route = (path: string, pattern: RegExp) => path.match(pattern);
 async function probe(cmd: string): Promise<string> {
   return await new Promise(resolve => {
     const name = process.platform === "win32" ? `${cmd}.cmd` : cmd;
-    const child = spawn(name, ["--version"], { windowsHide: true, shell: process.platform === "win32", stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(name, ["--version"], {
+      windowsHide: true,
+      shell: process.platform === "win32",
+      env: buildSafeCodexEnv(process.env),
+      stdio: ["ignore", "pipe", "pipe"]
+    });
     let data = "";
-    const timer = setTimeout(() => child.kill(), 6000);
+    const timer = setTimeout(() => { void terminateProcessTree(child); }, 6000);
     child.stdout.on("data", b => { data += b.toString().slice(0, 200); });
     child.on("error", () => { clearTimeout(timer); resolve("no_detectado"); });
     child.on("close", code => { clearTimeout(timer); resolve(code === 0 ? data.trim().slice(0, 100) || "instalado" : "no_detectado"); });
@@ -51,7 +59,23 @@ const server = createServer(async (req, res) => {
     if (origin && origin !== `http://${hostname}:${port}` && origin !== `http://localhost:${port}`) return send(res, 403, { error: "Origen no autorizado" });
     if (req.method === "GET" && pathname === "/api/state") return send(res, 200, store.snapshot());
     if (req.method === "GET" && pathname === "/api/providers") {
-      return send(res, 200, { codex: { installed: await probe("codex"), quota: null, quotaSource: "unavailable" }, opencode: { installed: await probe("opencode"), quota: null, quotaSource: "unavailable" }, google: { installed: "no_integrado", quota: null, quotaSource: "unavailable" } });
+      const [codexHealth, codexQuota, opencodeInstalled] = await Promise.all([
+        codexAdapter.health(),
+        codexAdapter.quota(),
+        probe("opencode")
+      ]);
+      return send(res, 200, {
+        codex: {
+          installed: codexHealth.installed ? (codexHealth.version || "instalado") : "no_detectado",
+          installedBool: codexHealth.installed,
+          authenticated: codexHealth.authenticated,
+          message: codexHealth.message,
+          quota: codexQuota.remaining,
+          quotaSource: codexQuota.confidence === "unknown" ? "unavailable" : (codexQuota.source || "unknown")
+        },
+        opencode: { installed: opencodeInstalled, quota: null, quotaSource: "unavailable" },
+        google: { installed: "no_integrado", quota: null, quotaSource: "unavailable" }
+      });
     }
     if (req.method === "POST" && pathname === "/api/projects") {
       const data = await body(req);
@@ -98,7 +122,7 @@ const server = createServer(async (req, res) => {
       if (!task || task.engine !== "codex" || !canStart(task, s.tasks) || isRunning(taskId) || launchInProgress.has(taskId)) throw new Error("La tarea no está disponible para ejecutar");
       launchInProgress.add(taskId);
       // La ejecución se inicia solo mediante este clic explícito del usuario.
-      void executeCodex(store, taskId).catch(async e => {
+      void executeCodex(store, taskId, codexAdapter).catch(async e => {
         await store.change(s => {
           const t = s.tasks.find(t => t.id === taskId);
           if (t && t.status === "running") { t.status = "failed"; t.error = String(e.message || e).slice(0, 700); t.finishedAt = new Date().toISOString(); }
@@ -106,6 +130,13 @@ const server = createServer(async (req, res) => {
         });
       }).finally(() => { launchInProgress.delete(taskId); });
       return send(res, 202, { accepted: true, taskId });
+    }
+    const cancelPath = route(pathname, /^\/api\/tasks\/([^/]+)\/cancel$/);
+    if (req.method === "POST" && cancelPath) {
+      await body(req);
+      const cancelled = await cancelTask(cancelPath[1], "Cancelado por el usuario desde API");
+      if (!cancelled) throw new Error("La tarea no está en ejecución");
+      return send(res, 200, { ok: true });
     }
     const manualPath = route(pathname, /^\/api\/tasks\/([^/]+)\/complete-manual$/);
     if (req.method === "POST" && manualPath) {
