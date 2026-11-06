@@ -1,0 +1,80 @@
+import type { Provenance, StructuredError } from "./common.ts";
+
+/** Categoría semántica de un registro en la memoria del proyecto. */
+export type MemoryCategory =
+  | "architecture-decision"
+  | "verified-fact"
+  | "constraint"
+  | "risk"
+  | "handoff-note";
+
+/**
+ * Unidad estructurada de memoria con procedencia explícita.
+ * Permite separar conocimiento aprobado por el usuario de hallazgos propuestos por IA.
+ */
+export interface MemoryEntry {
+  id: string;
+  projectId: string;
+  missionId: string | null;
+  taskId: string | null;
+  category: MemoryCategory;
+  title: string;
+  content: string;
+  provenance: Provenance;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * Resumen de una tarea previa incluido dentro de un paquete de checkpoint/handoff.
+ */
+export interface CheckpointTaskSummary {
+  taskId: string;
+  title: string;
+  agentId: string;
+  status: "pending" | "running" | "completed" | "failed" | "interrupted" | "cancelled";
+  summary: string;
+  provenance: Provenance;
+  error: StructuredError | null;
+}
+
+/**
+ * Instantánea portable del estado de una misión para recuperación tras caídas
+ * y traspaso limpio entre proveedores distintos (p. ej. Codex -> OpenCode) sin
+ * necesidad de reexplicar el proyecto manualmente.
+ */
+export interface ContextCheckpoint {
+  id: string;
+  schemaVersion: 1;
+  projectId: string;
+  missionId: string;
+  missionObjective: string;
+  createdAt: string;
+  baseGitSha: string | null;
+  headGitSha: string | null;
+  worktreePath: string | null;
+  modifiedFiles: string[];
+  approvedDecisions: string[];
+  taskSummaries: CheckpointTaskSummary[];
+  pendingTaskIds: string[];
+  verificationPassed: boolean | null;
+  nextRecommendedAction: string;
+  provenance: Provenance;
+}
+
+/**
+ * Contrato de persistencia e intercambio de contexto entre misiones y proveedores.
+ */
+export interface MemoryStore {
+  getApprovedMemory(projectId: string): Promise<MemoryEntry[]>;
+  appendMemoryEntry(entry: MemoryEntry): Promise<void>;
+  promoteTaskFinding(
+    taskId: string,
+    approvedBy: string,
+    category: MemoryCategory,
+    summary?: string
+  ): Promise<MemoryEntry>;
+  saveCheckpoint(checkpoint: ContextCheckpoint): Promise<void>;
+  getLatestCheckpoint(missionId: string): Promise<ContextCheckpoint | null>;
+  exportCheckpointMarkdown(checkpointId: string): Promise<string>;
+}
