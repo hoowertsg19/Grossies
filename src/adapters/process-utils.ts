@@ -18,32 +18,120 @@ const CODEX_CREDENTIAL_KEYS = new Set(["CODEX_API_KEY", "OPENAI_API_KEY"]);
 /** Credenciales directas de OpenCode: solo se transmiten con opt-in explícito. */
 const OPENCODE_CREDENTIAL_KEYS = new Set(["OPENCODE_API_KEY"]);
 
+/** Claves de configuración de OpenCode que nunca deben heredarse desde el entorno externo. */
+const BLOCKED_OPENCODE_ENV_KEYS = new Set([
+  "OPENCODE_CONFIG",
+  "OPENCODE_CONFIG_DIR",
+  "OPENCODE_CONFIG_CONTENT",
+  "OPENCODE_CONFIG_PROJECT_DISABLE",
+  "OPENCODE_DISABLE_PROJECT_CONFIG",
+  "OPENCODE_DISABLE_CLAUDE_CODE",
+  "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS"
+]);
+
+export interface OpenCodeV2Rule {
+  readonly action: string;
+  readonly resource: string;
+  readonly effect: "allow" | "deny" | "ask";
+}
+
 /**
- * Configuración aislada de solo lectura para OpenCode inyectada por variable de entorno.
- * Nunca modifica la configuración global del usuario en disco y bloquea activamente
- * edición, escritura, shell (`bash`), parches, subagentes (`task`), directorios externos y compartición pública.
+ * Reglas V2 de permisos de solo lectura para OpenCode 2.x.
+ * En `@opencode/Permission`, las reglas se evalúan con `.findLast()`, por lo que:
+ * 1. Se establece `*: deny` como base por defecto.
+ * 2. Se habilitan únicamente herramientas de lectura segura del workspace (`read`, `grep`, `glob`, `list`, `codesearch`).
+ * 3. Después de `read: *`, se colocan reglas `deny` explícitas para archivos sensibles (`.env`, claves, secretos, tokens).
+ * 4. Al final se colocan reglas `deny` explícitas e incondicionales para escritura, shell, subagentes, directorios externos, red y preguntas interactivas.
  */
-export const READONLY_OPENCODE_CONFIG = JSON.stringify({
+export const READONLY_OPENCODE_V2_PERMISSIONS: readonly OpenCodeV2Rule[] = [
+  { action: "*", resource: "*", effect: "deny" },
+  { action: "read", resource: "*", effect: "allow" },
+  { action: "grep", resource: "*", effect: "allow" },
+  { action: "glob", resource: "*", effect: "allow" },
+  { action: "list", resource: "*", effect: "allow" },
+  { action: "codesearch", resource: "*", effect: "allow" },
+  { action: "read", resource: "*.env", effect: "deny" },
+  { action: "read", resource: "*.env.*", effect: "deny" },
+  { action: "read", resource: "*secret*", effect: "deny" },
+  { action: "read", resource: "*credential*", effect: "deny" },
+  { action: "read", resource: "*.pem", effect: "deny" },
+  { action: "read", resource: "*.key", effect: "deny" },
+  { action: "read", resource: "*.pfx", effect: "deny" },
+  { action: "read", resource: "*.p12", effect: "deny" },
+  { action: "read", resource: "*id_rsa*", effect: "deny" },
+  { action: "read", resource: "*id_ed25519*", effect: "deny" },
+  { action: "read", resource: "*auth.json*", effect: "deny" },
+  { action: "read", resource: "*.npmrc", effect: "deny" },
+  { action: "read", resource: "*.netrc", effect: "deny" },
+  { action: "shell", resource: "*", effect: "deny" },
+  { action: "edit", resource: "*", effect: "deny" },
+  { action: "multiedit", resource: "*", effect: "deny" },
+  { action: "todowrite", resource: "*", effect: "deny" },
+  { action: "subagent", resource: "*", effect: "deny" },
+  { action: "external_directory", resource: "*", effect: "deny" },
+  { action: "webfetch", resource: "*", effect: "deny" },
+  { action: "websearch", resource: "*", effect: "deny" },
+  { action: "browser", resource: "*", effect: "deny" },
+  { action: "question", resource: "*", effect: "deny" }
+];
+
+/**
+ * Políticas V2 (`opencode.config.policy`) evaluadas en el hook `permission.evaluate` (con prioridad sobre permisos guardados en SQLite)
+ * y en la inicialización de integraciones (`integration.use` para bloquear servidores MCP y skills locales).
+ */
+export const READONLY_OPENCODE_V2_POLICIES: readonly OpenCodeV2Rule[] = [
+  { action: "integration.use", resource: "mcp:*", effect: "deny" },
+  { action: "integration.use", resource: "skill:*", effect: "deny" },
+  { action: "tool.use", resource: "shell:*", effect: "deny" },
+  { action: "tool.use", resource: "edit:*", effect: "deny" },
+  { action: "tool.use", resource: "multiedit:*", effect: "deny" },
+  { action: "tool.use", resource: "todowrite:*", effect: "deny" },
+  { action: "tool.use", resource: "subagent:*", effect: "deny" },
+  { action: "tool.use", resource: "external_directory:*", effect: "deny" },
+  { action: "tool.use", resource: "webfetch:*", effect: "deny" },
+  { action: "tool.use", resource: "websearch:*", effect: "deny" },
+  { action: "tool.use", resource: "browser:*", effect: "deny" },
+  { action: "tool.use", resource: "question:*", effect: "deny" },
+  { action: "tool.use", resource: "read:*.env", effect: "deny" },
+  { action: "tool.use", resource: "read:*.env.*", effect: "deny" },
+  { action: "tool.use", resource: "read:*secret*", effect: "deny" },
+  { action: "tool.use", resource: "read:*credential*", effect: "deny" },
+  { action: "tool.use", resource: "read:*.pem", effect: "deny" },
+  { action: "tool.use", resource: "read:*.key", effect: "deny" },
+  { action: "tool.use", resource: "read:*.pfx", effect: "deny" },
+  { action: "tool.use", resource: "read:*.p12", effect: "deny" },
+  { action: "tool.use", resource: "read:*id_rsa*", effect: "deny" },
+  { action: "tool.use", resource: "read:*id_ed25519*", effect: "deny" },
+  { action: "tool.use", resource: "read:*auth.json*", effect: "deny" },
+  { action: "tool.use", resource: "read:*.npmrc", effect: "deny" },
+  { action: "tool.use", resource: "read:*.netrc", effect: "deny" }
+];
+
+/**
+ * Documento canónico de configuración V2 de solo lectura para OpenCode 2.x.
+ * Sobrescribe los permisos del agente `build` al final de la cadena de documentos y deshabilita otros agentes (`plan`, `explore`, `general`).
+ */
+export const READONLY_OPENCODE_CONFIG_OBJECT = {
   share: "disabled",
-  permission: {
-    edit: "deny",
-    write: "deny",
-    bash: "deny",
-    patch: "deny",
-    multiedit: "deny",
-    task: "deny",
-    external_directory: "deny",
-    webfetch: "deny"
-  },
-  tools: {
-    write: false,
-    edit: false,
-    bash: false,
-    patch: false,
-    multiedit: false,
-    task: false
+  default_agent: "build",
+  permissions: READONLY_OPENCODE_V2_PERMISSIONS,
+  policies: READONLY_OPENCODE_V2_POLICIES,
+  agents: {
+    build: {
+      permissions: READONLY_OPENCODE_V2_PERMISSIONS
+    },
+    plan: { disabled: true },
+    explore: { disabled: true },
+    general: { disabled: true }
   }
-});
+} as const;
+
+/**
+ * Configuración aislada de solo lectura para OpenCode V2 inyectada por `OPENCODE_CONFIG_CONTENT`.
+ * Nunca modifica la configuración global del usuario en disco y bloquea preventivamente
+ * shell, edición/escritura, lectura de secretos, subagentes, directorios externos, red, MCP y skills.
+ */
+export const READONLY_OPENCODE_CONFIG = JSON.stringify(READONLY_OPENCODE_CONFIG_OBJECT);
 
 export interface SafeEnvOptions {
   /** Permite pasar CODEX_API_KEY / OPENAI_API_KEY. Por defecto false: se usa la sesión de `codex login`. */
@@ -72,8 +160,10 @@ export function buildSafeCodexEnv(sourceEnv: NodeJS.ProcessEnv = process.env, op
 }
 
 /**
- * Construye un entorno filtrado para OpenCode e inyecta la política de solo lectura en `OPENCODE_CONFIG_CONTENT`
- * sin tocar la configuración global del usuario ni filtrar tokens de terceros.
+ * Construye un entorno filtrado para OpenCode V2:
+ * - Inyecta la política V2 de solo lectura en `OPENCODE_CONFIG_CONTENT`.
+ * - Deshabilita la carga de configuraciones de proyecto (`opencode.json`, `.opencode`) y de `.claude`/`.agents` del workspace inspeccionado.
+ * - Elimina cualquier ruta de configuración externa (`OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR`) y secretos de terceros.
  */
 export function buildSafeOpenCodeEnv(
   sourceEnv: NodeJS.ProcessEnv = process.env,
@@ -83,12 +173,40 @@ export function buildSafeOpenCodeEnv(
   for (const [key, value] of Object.entries(sourceEnv)) {
     if (value === undefined) continue;
     const upper = key.toUpperCase();
+    if (BLOCKED_OPENCODE_ENV_KEYS.has(upper)) continue;
     if (BASE_ENV_KEYS.has(upper) || (options.allowOpenCodeCredentialEnv === true && OPENCODE_CREDENTIAL_KEYS.has(upper))) {
       safe[key] = value;
     }
   }
   safe.OPENCODE_CONFIG_CONTENT = READONLY_OPENCODE_CONFIG;
+  safe.OPENCODE_CONFIG_PROJECT_DISABLE = "1";
+  safe.OPENCODE_DISABLE_PROJECT_CONFIG = "1";
+  safe.OPENCODE_DISABLE_CLAUDE_CODE = "1";
+  safe.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS = "1";
   return safe;
+}
+
+/**
+ * Verifica que el entorno efectivo que se pasará a OpenCode contenga intactas
+ * las barreras preventivas V2 y el aislamiento de configuraciones de proyecto.
+ */
+export function verifyEffectiveOpenCodeEnv(env: NodeJS.ProcessEnv): { valid: boolean; reason: string | null } {
+  if (env.OPENCODE_CONFIG_CONTENT !== READONLY_OPENCODE_CONFIG) {
+    return { valid: false, reason: "OPENCODE_CONFIG_CONTENT ausente o alterado respecto a la política V2 de solo lectura" };
+  }
+  if (env.OPENCODE_CONFIG_PROJECT_DISABLE !== "1" || env.OPENCODE_DISABLE_PROJECT_CONFIG !== "1") {
+    return { valid: false, reason: "El bloqueo de configuración de proyecto de OpenCode no está activo" };
+  }
+  if (env.OPENCODE_DISABLE_CLAUDE_CODE !== "1" || env.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS !== "1") {
+    return { valid: false, reason: "El bloqueo de skills/configuración externa (.claude/.agents) no está activo" };
+  }
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (upper === "OPENCODE_CONFIG" || upper === "OPENCODE_CONFIG_DIR") {
+      return { valid: false, reason: `Variable de entorno externa no permitida: ${key}` };
+    }
+  }
+  return { valid: true, reason: null };
 }
 
 const BLOCKED_SEGMENTS = new Set([".ssh", ".gnupg", ".aws", ".azure", ".kube", ".codex", ".opencode", ".docker"]);

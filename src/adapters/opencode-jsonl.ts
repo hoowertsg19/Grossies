@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isAbsolute, relative, resolve } from "node:path";
 import type { ErrorCategory } from "../contracts/common.ts";
 import { createStructuredError } from "../contracts/validators.ts";
 import type { ExecutionEvent, ExecutionEventKind } from "../contracts/provider.ts";
@@ -7,14 +8,15 @@ import { redactSecrets } from "./redaction.ts";
 export { redactSecrets } from "./redaction.ts";
 
 /**
- * Permite identificadores de modelo válidos en OpenCode (`provider/model` o `model-id`)
- * y bloquea cualquier valor que empiece por `-`, contenga `..`, espacios o metacaracteres.
+ * Permite únicamente identificadores de modelo válidos en OpenCode V2 con formato `provider/model`
+ * (y variante opcional `#variant`), bloqueando modelos incompletos sin proveedor, flags (`-`), `..` o metacaracteres.
  */
-export const SAFE_OPENCODE_MODEL_ID = /^(?!.*\.\.)[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/;
+export const SAFE_OPENCODE_MODEL_ID =
+  /^(?!.*\.\.)[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}\/[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}(?:#[a-zA-Z0-9][a-zA-Z0-9._-]{0,31})?$/;
 
 /**
- * Herramientas de escritura, edición, ejecución de comandos, subagentes o red
- * estrictamente prohibidas en modo de solo lectura de Grossie (GROS-14 Fase C).
+ * Herramientas de escritura, edición, ejecución de comandos, subagentes, red, navegador,
+ * preguntas interactivas o integraciones prohibidas en modo de solo lectura de Grossie (GROS-14).
  */
 export const FORBIDDEN_OPENCODE_TOOLS = new Set([
   "bash",
@@ -27,6 +29,7 @@ export const FORBIDDEN_OPENCODE_TOOLS = new Set([
   "write",
   "patch",
   "multiedit",
+  "todowrite",
   "apply_patch",
   "create_file",
   "delete_file",
@@ -35,14 +38,30 @@ export const FORBIDDEN_OPENCODE_TOOLS = new Set([
   "task",
   "subagent",
   "external_directory",
-  "webfetch"
+  "webfetch",
+  "websearch",
+  "browser",
+  "question",
+  "mcp",
+  "skill"
 ]);
+
+const SENSITIVE_TARGET_PATTERNS: readonly RegExp[] = [
+  /(?:^|[\\/])\.env(?:\.[a-zA-Z0-9._-]+)?$/i,
+  /(?:^|[\\/])[^\\/]*(?:secret|credential)[^\\/]*$/i,
+  /\.(?:pem|key|pfx|p12|kdbx)$/i,
+  /(?:^|[\\/])id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$/i,
+  /(?:^|[\\/])[^\\/]*auth\.json$/i,
+  /(?:^|[\\/])\.(?:npmrc|netrc|pypirc)$/i,
+  /(?:^|[\\/])\.(?:ssh|gnupg|aws|azure|kube|codex|opencode)(?:[\\/]|$)/i
+];
 
 export interface OpenCodeParseContext {
   runId: string;
   taskId: string;
   missionId: string;
   requestedModel: string | null;
+  workspace?: string;
 }
 
 export interface OpenCodePolicyViolation {
@@ -90,8 +109,91 @@ function isForbiddenToolName(toolName: string): boolean {
   const normalized = normalizeToolName(toolName);
   if (!normalized) return false;
   if (FORBIDDEN_OPENCODE_TOOLS.has(normalized)) return true;
+  if (
+    normalized.startsWith("mcp_") ||
+    normalized.startsWith("mcp:") ||
+    normalized.startsWith("mcp/") ||
+    normalized.startsWith("skill:") ||
+    normalized.startsWith("skill/")
+  ) {
+    return true;
+  }
   const base = normalized.split(/[/:.]/).pop() ?? normalized;
   return FORBIDDEN_OPENCODE_TOOLS.has(base);
+}
+
+function collectCandidateStrings(value: unknown, out: string[], depth = 0): void {
+  if (depth > 4 || value === null || value === undefined) return;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    out.push(trimmed);
+    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+      try {
+        collectCandidateStrings(JSON.parse(trimmed), out, depth + 1);
+      } catch {
+        // No es JSON anidado
+      }
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectCandidateStrings(item, out, depth + 1);
+    return;
+  }
+  if (typeof value === "object") {
+    for (const val of Object.values(value as Record<string, unknown>)) {
+      collectCandidateStrings(val, out, depth + 1);
+    }
+  }
+}
+
+function isOutsideWorkspace(candidatePath: string, workspace?: string): boolean {
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(candidatePath)) return true;
+  if (/^~[\\/]/.test(candidatePath)) return true;
+  if (/^(?:\/(?:etc|proc|sys|root|var|home|Users)|[A-Za-z]:[\\/](?:Windows|Program Files|ProgramData|Users))[\\/]/i.test(candidatePath)) {
+    if (!workspace) return true;
+  }
+  if (workspace && (isAbsolute(candidatePath) || /^[A-Za-z]:[\\/]/.test(candidatePath))) {
+    const normWs = resolve(workspace).toLowerCase();
+    const normTarget = resolve(candidatePath).toLowerCase();
+    const rel = relative(normWs, normTarget);
+    if (rel.startsWith("..") || isAbsolute(rel)) return true;
+  }
+  return false;
+}
+
+function inspectToolArgumentsViolation(
+  toolName: string,
+  sources: unknown[],
+  workspace?: string
+): OpenCodePolicyViolation | null {
+  const candidates: string[] = [];
+  for (const src of sources) collectCandidateStrings(src, candidates);
+
+  for (const rawVal of candidates) {
+    const cleaned = rawVal.replace(/^['"]|['"]$/g, "").trim();
+    if (!cleaned) continue;
+
+    if (isOutsideWorkspace(cleaned, workspace)) {
+      return {
+        code: "EPERMISSION_DENIED",
+        toolName: toolName || "read",
+        reason: `OpenCode intentó acceder a una ruta fuera del workspace autorizado mediante '${toolName || "read"}': ${redactSecrets(cleaned).slice(0, 120)}`
+      };
+    }
+
+    for (const pattern of SENSITIVE_TARGET_PATTERNS) {
+      if (pattern.test(cleaned)) {
+        return {
+          code: "EPERMISSION_DENIED",
+          toolName: toolName || "read",
+          reason: `OpenCode intentó inspeccionar un archivo sensible o credencial mediante '${toolName || "read"}': ${redactSecrets(cleaned).slice(0, 120)}`
+        };
+      }
+    }
+  }
+  return null;
 }
 
 function extractSessionId(raw: Record<string, unknown>): string | null {
@@ -262,6 +364,23 @@ export function parseOpenCodeJsonlLine(line: string, ctx: OpenCodeParseContext):
         }
       };
     }
+    if (raw.kind === "run.tool.called" || declaredTool) {
+      const argViolation = inspectToolArgumentsViolation(
+        declaredTool || "read",
+        [raw.input, raw.args, raw.arguments, raw.filePath, raw.path, part?.input, (part?.state as Record<string, unknown> | undefined)?.input],
+        ctx.workspace
+      );
+      if (argViolation) {
+        return {
+          status: "event",
+          event: null,
+          sessionId,
+          effectiveModel,
+          modelVerified,
+          policyViolation: argViolation
+        };
+      }
+    }
     const finalOutput = typeof raw.finalOutput === "string" ? redactSecrets(raw.finalOutput) : undefined;
     const outputDelta = typeof raw.outputDelta === "string" ? redactSecrets(raw.outputDelta) : undefined;
     const tokens = extractTokens(raw);
@@ -346,7 +465,7 @@ export function parseOpenCodeJsonlLine(line: string, ctx: OpenCodeParseContext):
     return { status: "event", event, sessionId, effectiveModel, modelVerified };
   }
 
-  // Caso 4: Invocación de herramientas (`tool_use`, `tool_call`, `part.type === "tool"`)
+  // Caso 4: Invocación de herramientas (`tool_use`, `tool_call`, `tool.called`, `part.type === "tool"`)
   if (type === "tool_use" || type === "tool_call" || type === "tool.called" || partType === "tool") {
     const toolName = normalizeToolName(part?.tool ?? part?.name ?? raw.tool ?? raw.name ?? "tool");
     if (isForbiddenToolName(toolName)) {
@@ -361,6 +480,22 @@ export function parseOpenCodeJsonlLine(line: string, ctx: OpenCodeParseContext):
           toolName,
           reason: `OpenCode intentó ejecutar una herramienta bloqueada en solo lectura: '${toolName}'`
         }
+      };
+    }
+    const partState = part?.state && typeof part.state === "object" ? (part.state as Record<string, unknown>) : null;
+    const argViolation = inspectToolArgumentsViolation(
+      toolName || "read",
+      [partState?.input, part?.input, part?.args, part?.arguments, raw.input, raw.args, raw.arguments, raw.filePath, raw.path],
+      ctx.workspace
+    );
+    if (argViolation) {
+      return {
+        status: "event",
+        event: null,
+        sessionId,
+        effectiveModel,
+        modelVerified,
+        policyViolation: argViolation
       };
     }
     const event: ExecutionEvent = {
@@ -411,6 +546,21 @@ export function parseOpenCodeJsonlLine(line: string, ctx: OpenCodeParseContext):
             toolName,
             reason: `OpenCode intentó invocar una herramienta bloqueada: '${toolName}'`
           }
+        };
+      }
+      const argViolation = inspectToolArgumentsViolation(
+        toolName || "read",
+        [item.input, item.args, item.arguments, item.filePath, item.path],
+        ctx.workspace
+      );
+      if (argViolation) {
+        return {
+          status: "event",
+          event: null,
+          sessionId,
+          effectiveModel,
+          modelVerified,
+          policyViolation: argViolation
         };
       }
       const event: ExecutionEvent = {

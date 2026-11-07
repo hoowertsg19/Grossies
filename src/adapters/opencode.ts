@@ -19,23 +19,36 @@ import {
 } from "./opencode-jsonl.ts";
 import { redactDeep, redactSecrets } from "./redaction.ts";
 import { resolveOpenCodeCommand, type ResolvedCommand } from "./command-resolver.ts";
-import { buildSafeOpenCodeEnv, terminateProcessTree, validateProjectWorkspace, type KillerSpawnFn } from "./process-utils.ts";
+import {
+  buildSafeOpenCodeEnv,
+  terminateProcessTree,
+  validateProjectWorkspace,
+  verifyEffectiveOpenCodeEnv,
+  type KillerSpawnFn
+} from "./process-utils.ts";
 
 export { SAFE_OPENCODE_MODEL_ID } from "./opencode-jsonl.ts";
 
+/** Flags de CLI utilizados por `OpenCodeAdapter.execute` en `opencode run`, verificables por contrato. */
+export const OPENCODE_RUN_STATIC_FLAGS = ["--standalone", "--format", "--agent", "--model"] as const;
+
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_PROBE_TIMEOUT_MS = 12_000;
+const DEFAULT_HEALTH_CACHE_TTL_MS = 15_000;
 const MAX_LOG_BYTES = 3_000_000;
 const OUTPUT_CAP = 15_000;
 const PROMPT_CAP = 8_000;
 const ACCESS_DENIED = /acceso denegado|access is denied|permission denied|operation not permitted/i;
 const NOT_LOGGED_IN = /not logged in|no credentials|0 credentials|unauthenticated|login required|sin credenciales|please (run )?opencode auth/i;
-const COMPATIBLE_SEMVER = /(?:^|\b)v?([1-9]\d*)\.\d+\.\d+/i;
+/** Solo se declara compatibilidad con la serie OpenCode 2.x validada por los contratos V2. */
+const COMPATIBLE_SEMVER = /(?:^|\b)v?2\.\d+\.\d+/i;
 
 export interface OpenCodeAdapterOptions {
   logDir?: string | null;
   defaultTimeoutMs?: number;
   probeTimeoutMs?: number;
+  /** Tiempo de vida en ms del caché de `health()` (por defecto 15_000 ms; 0 deshabilita caché TTL pero mantiene deduplicación en vuelo). */
+  healthCacheTtlMs?: number;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   spawnFn?: typeof spawn;
@@ -110,6 +123,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
   private readonly logDir: string | null;
   private readonly defaultTimeoutMs: number;
   private readonly probeTimeoutMs: number;
+  private readonly healthCacheTtlMs: number;
   private readonly platform: NodeJS.Platform;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly spawnFn: typeof spawn;
@@ -117,11 +131,14 @@ export class OpenCodeAdapter implements ProviderAdapter {
   private readonly resolver: () => Promise<ResolvedCommand>;
   private readonly allowCredentialEnv: boolean;
   private readonly activeRuns = new Map<string, ActiveRun>();
+  private cachedHealth: { value: ProviderHealth; expiresAt: number } | null = null;
+  private inFlightHealth: Promise<ProviderHealth> | null = null;
 
   constructor(options: OpenCodeAdapterOptions = {}) {
     this.logDir = options.logDir ?? null;
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+    this.healthCacheTtlMs = options.healthCacheTtlMs ?? DEFAULT_HEALTH_CACHE_TTL_MS;
     this.platform = options.platform ?? process.platform;
     this.baseEnv = options.env ?? process.env;
     this.spawnFn = options.spawnFn ?? spawn;
@@ -138,6 +155,11 @@ export class OpenCodeAdapter implements ProviderAdapter {
     return this.activeRuns.size;
   }
 
+  /** Invalida el resultado cacheado de `health()` ante cambios de sesión o errores de autenticación. */
+  invalidateHealthCache(): void {
+    this.cachedHealth = null;
+  }
+
   private childEnv(): NodeJS.ProcessEnv {
     return buildSafeOpenCodeEnv(this.baseEnv, { allowOpenCodeCredentialEnv: this.allowCredentialEnv });
   }
@@ -146,14 +168,15 @@ export class OpenCodeAdapter implements ProviderAdapter {
     resolved: ResolvedCommand,
     args: string[],
     cwd?: string,
-    stdinMode: "pipe" | "ignore" = "pipe"
+    stdinMode: "pipe" | "ignore" = "pipe",
+    explicitEnv?: NodeJS.ProcessEnv
   ): ChildProcess {
     return this.spawnFn(resolved.command as string, [...resolved.prefixArgs, ...args], {
       ...(cwd ? { cwd } : {}),
       shell: false,
       windowsHide: true,
       detached: this.platform !== "win32",
-      env: this.childEnv(),
+      env: explicitEnv ?? this.childEnv(),
       stdio: [stdinMode, "pipe", "pipe"]
     });
   }
@@ -184,7 +207,35 @@ export class OpenCodeAdapter implements ProviderAdapter {
     });
   }
 
+  /**
+   * Consulta el estado del CLI y su autenticación con deduplicación de consultas en vuelo
+   * y caché de vida corta (`healthCacheTtlMs`) para evitar ráfagas de procesos concurrentes.
+   */
   async health(): Promise<ProviderHealth> {
+    const now = Date.now();
+    if (this.cachedHealth && now < this.cachedHealth.expiresAt) {
+      return { ...this.cachedHealth.value };
+    }
+    if (this.inFlightHealth) {
+      const shared = await this.inFlightHealth;
+      return { ...shared };
+    }
+    const probePromise = this.computeHealth();
+    this.inFlightHealth = probePromise;
+    try {
+      const result = await probePromise;
+      if (this.healthCacheTtlMs > 0) {
+        this.cachedHealth = { value: result, expiresAt: Date.now() + this.healthCacheTtlMs };
+      }
+      return { ...result };
+    } finally {
+      if (this.inFlightHealth === probePromise) {
+        this.inFlightHealth = null;
+      }
+    }
+  }
+
+  private async computeHealth(): Promise<ProviderHealth> {
     const checkedAt = new Date().toISOString();
     const base = { providerId: "opencode" as const, checkedAt };
     const resolved = await this.resolver();
@@ -214,7 +265,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
         authenticated: null,
         version,
         cliState: "unsupported",
-        message: `Versión de OpenCode incompatible o no soportada: ${version ?? "desconocida"} (se requiere >= 1.0.0)`
+        message: `Versión de OpenCode incompatible o no soportada: ${version ?? "desconocida"} (se requiere OpenCode 2.x)`
       };
     }
 
@@ -336,12 +387,22 @@ export class OpenCodeAdapter implements ProviderAdapter {
       });
 
     if (input.requestedModel && !requestedModel) {
-      yield fail("EINVALID_MODEL", "validation", "Identificador de modelo inválido para OpenCode");
+      yield fail(
+        "EINVALID_MODEL",
+        "validation",
+        "Identificador de modelo inválido para OpenCode: debe usar el formato 'provider/model'"
+      );
       return;
     }
     const perm = canExecuteWithPermissions({ permissions: ["read-only"] }, input.permissions, "not-required");
     if (!perm.allowed) {
       yield fail("EPERMISSION_DENIED", "permission", perm.reason || "Permiso denegado: OpenCode solo opera en modo lectura");
+      return;
+    }
+    const safeChildEnv = this.childEnv();
+    const envCheck = verifyEffectiveOpenCodeEnv(safeChildEnv);
+    if (!envCheck.valid) {
+      yield fail("EPERMISSION_DENIED", "permission", envCheck.reason || "La política efectiva V2 de solo lectura no pudo verificarse");
       return;
     }
     if (this.activeRuns.has(input.runId)) {
@@ -359,6 +420,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
     }
     const resolved = await this.resolver();
     if (resolved.state !== "executable" || !resolved.command) {
+      this.invalidateHealthCache();
       yield fail("EOPENCODE_UNAVAILABLE", "provider-unavailable", resolved.reason);
       return;
     }
@@ -366,12 +428,12 @@ export class OpenCodeAdapter implements ProviderAdapter {
     const logFile = this.logDir ? join(this.logDir, `${input.taskId}.jsonl`) : null;
     if (this.logDir) await mkdir(this.logDir, { recursive: true });
 
-    // Nunca se incluye `--auto`. Se ejecuta en modo `--standalone` con salida JSON estructurada.
-    const args: string[] = ["run", "--standalone", "--format", "json", "--dir", ws.resolvedPath];
+    // Nunca se incluye `--auto` ni `--dir` (OpenCode V2 usa `cwd` del proceso). Se fuerza `--agent build` bajo política V2 read-only.
+    const args: string[] = ["run", "--standalone", "--format", "json", "--agent", "build"];
     if (requestedModel) args.push("--model", requestedModel);
     args.push(buildReadOnlyPrompt(input));
 
-    const child = this.spawnResolved(resolved, args, ws.resolvedPath);
+    const child = this.spawnResolved(resolved, args, ws.resolvedPath, "pipe", safeChildEnv);
     const state: ActiveRun = { child, cancelledReason: null, terminating: null };
     this.activeRuns.set(input.runId, state);
 
@@ -413,7 +475,8 @@ export class OpenCodeAdapter implements ProviderAdapter {
         runId: input.runId,
         taskId: input.taskId,
         missionId: input.missionId,
-        requestedModel
+        requestedModel,
+        workspace: ws.resolvedPath
       });
       if (parsed.effectiveModel && parsed.modelVerified && SAFE_OPENCODE_MODEL_ID.test(parsed.effectiveModel)) {
         effectiveModel = parsed.effectiveModel;
@@ -432,6 +495,9 @@ export class OpenCodeAdapter implements ProviderAdapter {
       if (parsed.tokensUsed) tokensUsed = parsed.tokensUsed;
       if (parsed.event) {
         if (parsed.event.kind === "run.failed") {
+          if (parsed.event.error?.category === "auth") {
+            this.invalidateHealthCache();
+          }
           streamFailedEvent = parsed.event;
           push(parsed.event);
         } else if (parsed.event.kind !== "run.started" && parsed.event.kind !== "run.completed") {
@@ -499,6 +565,9 @@ export class OpenCodeAdapter implements ProviderAdapter {
       } else {
         const raw = redactSecrets(spawnError?.message || stderrBuf || `Proceso de OpenCode finalizó con código ${code ?? "desconocido"}`).slice(-1000);
         const classified = classifyOpenCodeErrorMessage(raw);
+        if (classified.category === "auth") {
+          this.invalidateHealthCache();
+        }
         const errCode = classified.code === "EOPENCODE_EVENT" ? "EOPENCODE_EXIT" : classified.code;
         push(make("run.failed", raw, {
           ...modelInfo,
