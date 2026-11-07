@@ -10,6 +10,7 @@ import { cancelTask, executeCodex, isRunning } from "./runner.ts";
 import { CodexAdapter } from "./adapters/codex.ts";
 import { resolveCliCommand } from "./adapters/command-resolver.ts";
 import { buildSafeCodexEnv, terminateProcessTree, validateProjectWorkspace } from "./adapters/process-utils.ts";
+import { isSafeIdentifier } from "./handoff.ts";
 
 const here = fileURLToPath(new URL("..", import.meta.url));
 const root = resolve(here);
@@ -35,6 +36,18 @@ async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
   return result;
 }
 const route = (path: string, pattern: RegExp) => path.match(pattern);
+function requireSafeParam(raw: string): string {
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    throw new Error("Identificador de ruta malformado");
+  }
+  if (decoded !== raw || !isSafeIdentifier(decoded)) {
+    throw new Error("Identificador inválido o no permitido");
+  }
+  return decoded;
+}
 
 async function probe(cmd: string): Promise<string> {
   const resolved = await resolveCliCommand(cmd, process.env);
@@ -95,10 +108,11 @@ const server = createServer(async (req, res) => {
     }
     const memoryPath = route(pathname, /^\/api\/projects\/([^/]+)\/memory$/);
     if (req.method === "PATCH" && memoryPath) {
+      const projectId = requireSafeParam(memoryPath[1]);
       const data = await body(req);
       if (typeof data.memory !== "string" || data.memory.length > 12000) throw new Error("Memoria inválida o demasiado larga");
       await store.change(s => {
-        const p = s.projects.find(p => p.id === memoryPath[1]);
+        const p = s.projects.find(p => p.id === projectId);
         if (!p) throw new Error("Proyecto inexistente");
         p.memory = String(data.memory);
         store.event(s, "memory.updated", `Memoria actualizada: ${p.name}`);
@@ -109,6 +123,7 @@ const server = createServer(async (req, res) => {
       const data = await body(req);
       const objective = String(data.objective || "").trim();
       const projectId = String(data.projectId || "");
+      if (!isSafeIdentifier(projectId)) throw new Error("Proyecto inexistente");
       if (objective.length < 12 || objective.length > 2000) throw new Error("Objetivo: entre 12 y 2000 caracteres");
       if (!store.snapshot().projects.some(p => p.id === projectId)) throw new Error("Proyecto inexistente");
       const id = randomUUID();
@@ -121,14 +136,14 @@ const server = createServer(async (req, res) => {
     }
     const checkpointPath = route(pathname, /^\/api\/missions\/([^/]+)\/checkpoint$/);
     if (req.method === "GET" && checkpointPath) {
-      const missionId = checkpointPath[1];
+      const missionId = requireSafeParam(checkpointPath[1]);
       const cp = await store.getLatestCheckpoint(missionId);
       if (!cp) return send(res, 404, { error: "No hay checkpoints para esta misión" });
       return send(res, 200, cp);
     }
     if (req.method === "POST" && checkpointPath) {
       await body(req);
-      const missionId = checkpointPath[1];
+      const missionId = requireSafeParam(checkpointPath[1]);
       const s = store.snapshot();
       if (!s.missions.some(m => m.id === missionId)) throw new Error("Misión inexistente");
       const cp = await store.createCheckpointForMission(missionId);
@@ -136,9 +151,12 @@ const server = createServer(async (req, res) => {
     }
     const handoffPath = route(pathname, /^\/api\/missions\/([^/]+)\/handoff$/);
     if (req.method === "GET" && handoffPath) {
-      const missionId = handoffPath[1];
+      const missionId = requireSafeParam(handoffPath[1]);
       const url = new URL(req.url || "/", `http://${hostname}:${port}`);
       const format = url.searchParams.get("format") || "markdown";
+      if (format !== "markdown" && format !== "json") {
+        throw new Error("Formato de handoff no soportado; usa markdown o json");
+      }
       const cp = await store.getLatestCheckpoint(missionId);
       if (!cp) return send(res, 404, { error: "No hay checkpoints para esta misión" });
       if (format === "json") {
@@ -151,7 +169,7 @@ const server = createServer(async (req, res) => {
     const runPath = route(pathname, /^\/api\/tasks\/([^/]+)\/run$/);
     if (req.method === "POST" && runPath) {
       await body(req);
-      const taskId = runPath[1];
+      const taskId = requireSafeParam(runPath[1]);
       const s = store.snapshot();
       const task = s.tasks.find(t => t.id === taskId);
       if (!task || task.engine !== "codex" || !canStart(task, s.tasks) || isRunning(taskId) || launchInProgress.has(taskId)) throw new Error("La tarea no está disponible para ejecutar");
@@ -169,17 +187,19 @@ const server = createServer(async (req, res) => {
     const cancelPath = route(pathname, /^\/api\/tasks\/([^/]+)\/cancel$/);
     if (req.method === "POST" && cancelPath) {
       await body(req);
-      const cancelled = await cancelTask(cancelPath[1], "Cancelado por el usuario desde API");
+      const taskId = requireSafeParam(cancelPath[1]);
+      const cancelled = await cancelTask(taskId, "Cancelado por el usuario desde API");
       if (!cancelled) throw new Error("La tarea no está en ejecución");
       return send(res, 200, { ok: true });
     }
     const manualPath = route(pathname, /^\/api\/tasks\/([^/]+)\/complete-manual$/);
     if (req.method === "POST" && manualPath) {
+      const taskId = requireSafeParam(manualPath[1]);
       const data = await body(req);
       const output = String(data.output || "").trim();
       if (output.length < 15 || output.length > 12000) throw new Error("Pega un resultado de 15 a 12000 caracteres");
       await store.change(s => {
-        const t = s.tasks.find(t => t.id === manualPath[1]);
+        const t = s.tasks.find(t => t.id === taskId);
         if (!t || t.engine !== "manual" || !canStart(t, s.tasks)) throw new Error("Traspaso manual no disponible");
         t.status = "completed";
         t.output = output;
@@ -191,14 +211,16 @@ const server = createServer(async (req, res) => {
     const promotePath = route(pathname, /^\/api\/tasks\/([^/]+)\/promote-memory$/);
     if (req.method === "POST" && promotePath) {
       await body(req);
-      const entry = await store.promoteTaskFinding(promotePath[1], "usuario", "architecture-decision");
+      const taskId = requireSafeParam(promotePath[1]);
+      const entry = await store.promoteTaskFinding(taskId, "usuario", "architecture-decision");
       return send(res, 200, { ok: true, memoryEntry: entry });
     }
     const retryPath = route(pathname, /^\/api\/tasks\/([^/]+)\/retry$/);
     if (req.method === "POST" && retryPath) {
       await body(req);
+      const taskId = requireSafeParam(retryPath[1]);
       await store.change(s => {
-        const t = s.tasks.find(t => t.id === retryPath[1]);
+        const t = s.tasks.find(t => t.id === taskId);
         if (!t || !["failed", "interrupted"].includes(t.status)) throw new Error("No es posible reintentar esta tarea");
         t.status = "pending"; t.error = null; t.finishedAt = null;
         store.event(s, "task.retry", `Tarea habilitada para reintento: ${t.title}`, t.id);

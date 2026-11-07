@@ -128,11 +128,11 @@ export function buildCheckpointFromState(
     ? `Supervisar tarea ${requiresAttention.status}: ${requiresAttention.title}`
     : nextPending?.title ?? "Revisar resultados de la misión";
 
-  const verificationPassed = options?.verificationPassed !== undefined
-    ? options.verificationPassed
-    : (options?.testResults && options.testResults.length > 0
-        ? options.testResults.every(r => r.passed)
-        : null);
+  // M-3: verificationPassed nunca puede ser true sin evidencia verificable en testResults.
+  const hasTestResults = Array.isArray(options?.testResults) && options.testResults.length > 0;
+  const verificationPassed = hasTestResults
+    ? options!.testResults!.every(r => r.passed === true)
+    : (options?.verificationPassed === false ? false : null);
 
   return {
     id: randomUUID(),
