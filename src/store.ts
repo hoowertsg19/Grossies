@@ -4,20 +4,31 @@ import { randomUUID } from "node:crypto";
 import type { GrossieState, EventLog } from "./domain.ts";
 import { AGENTS } from "./domain.ts";
 import type {
+  ApprovalActionType,
+  ApprovalRequest,
+  CheckpointHistoricalEvidence,
   CheckpointTestResult,
   ContextCheckpoint,
   MemoryCategory,
   MemoryEntry,
-  MemoryStore
+  MemoryStore,
+  VerificationCheck,
+  VerificationResult
 } from "./contracts/index.ts";
 import { buildCheckpointFromState } from "./contracts/legacy-bridge.ts";
 import {
   formatHandoffJson,
   formatHandoffMarkdown,
   inspectGitState,
+  isAuthorizedMemoryEntry,
+  isDisallowedHumanIdentity,
   isSafeIdentifier,
+  isVerifiedTestResult,
+  markStoreAuthorizedCheckpoint,
+  markStoreAuthorizedMemory,
   validateCheckpoint,
   validateMemoryEntry,
+  type BuildHandoffOptions,
   type GitRunner
 } from "./handoff.ts";
 import { redactDeep, redactSecrets } from "./adapters/redaction.ts";
@@ -31,6 +42,13 @@ const VALID_TASK_STATUSES = new Set([
   "failed",
   "interrupted",
   "cancelled"
+]);
+
+const VALID_APPROVAL_STATUSES = new Set([
+  "not-required",
+  "pending",
+  "approved",
+  "rejected"
 ]);
 
 export function validateGrossieState(raw: unknown): { valid: boolean; reason?: string } {
@@ -86,22 +104,74 @@ export function validateGrossieState(raw: unknown): { valid: boolean; reason?: s
       return { valid: false, reason: "Campos obligatorios inválidos en task" };
     }
   }
+  if (obj.approvals !== undefined) {
+    if (!Array.isArray(obj.approvals)) {
+      return { valid: false, reason: "approvals debe ser un arreglo" };
+    }
+    for (const a of obj.approvals as unknown[]) {
+      if (!a || typeof a !== "object" || Array.isArray(a)) {
+        return { valid: false, reason: "Elemento inválido en approvals" };
+      }
+      const req = a as Record<string, unknown>;
+      if (
+        !isSafeIdentifier(req.id) ||
+        !isSafeIdentifier(req.taskId) ||
+        !isSafeIdentifier(req.missionId) ||
+        typeof req.status !== "string" ||
+        !VALID_APPROVAL_STATUSES.has(req.status)
+      ) {
+        return { valid: false, reason: "Campos obligatorios inválidos en ApprovalRequest" };
+      }
+    }
+  }
   if (obj.memoryEntries !== undefined) {
     if (!Array.isArray(obj.memoryEntries)) {
       return { valid: false, reason: "memoryEntries debe ser un arreglo" };
     }
-    for (const entry of obj.memoryEntries) {
-      const check = validateMemoryEntry(entry);
-      if (!check.valid) return { valid: false, reason: `memoryEntries corrupto: ${check.reason}` };
+    for (const entry of obj.memoryEntries as unknown[]) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        return { valid: false, reason: "Elemento inválido en memoryEntries" };
+      }
+      const e = entry as Record<string, unknown>;
+      if (
+        !isSafeIdentifier(e.id) ||
+        !isSafeIdentifier(e.projectId) ||
+        typeof e.title !== "string" ||
+        typeof e.content !== "string" ||
+        !e.provenance ||
+        typeof e.provenance !== "object" ||
+        Array.isArray(e.provenance)
+      ) {
+        return { valid: false, reason: "Estructura inválida en memoryEntries" };
+      }
     }
   }
   if (obj.checkpoints !== undefined) {
     if (!Array.isArray(obj.checkpoints)) {
       return { valid: false, reason: "checkpoints debe ser un arreglo" };
     }
-    for (const cp of obj.checkpoints) {
-      const check = validateCheckpoint(cp);
-      if (!check.valid) return { valid: false, reason: `checkpoints corrupto: ${check.reason}` };
+    for (const cp of obj.checkpoints as unknown[]) {
+      if (!cp || typeof cp !== "object" || Array.isArray(cp)) {
+        return { valid: false, reason: "Checkpoint inválido en checkpoints" };
+      }
+      const c = cp as Record<string, unknown>;
+      if (!isSafeIdentifier(c.id) || !isSafeIdentifier(c.projectId) || !isSafeIdentifier(c.missionId)) {
+        return { valid: false, reason: "Identificadores inválidos en checkpoints" };
+      }
+    }
+  }
+  if (obj.verificationResults !== undefined) {
+    if (!Array.isArray(obj.verificationResults)) {
+      return { valid: false, reason: "verificationResults debe ser un arreglo" };
+    }
+    for (const vr of obj.verificationResults as unknown[]) {
+      if (!vr || typeof vr !== "object" || Array.isArray(vr)) {
+        return { valid: false, reason: "Elemento inválido en verificationResults" };
+      }
+      const v = vr as Record<string, unknown>;
+      if (!isSafeIdentifier(v.id) || !isSafeIdentifier(v.missionId) || !Array.isArray(v.checks)) {
+        return { valid: false, reason: "Campos inválidos en verificationResults" };
+      }
     }
   }
   return { valid: true };
@@ -136,9 +206,46 @@ export class Store implements MemoryStore {
       missions: [],
       tasks: [],
       events: [],
+      approvals: [],
       memoryEntries: [],
-      checkpoints: []
+      checkpoints: [],
+      verificationResults: []
     };
+  }
+
+  /**
+   * M-3: Normaliza entradas históricas de memoria o checkpoints al cargar desde disco:
+   * - Si una `MemoryEntry` declara `trust: "user-approved"` pero carece de una `ApprovalRequest`
+   *   aprobada y verificable en `state.approvals`, se degrada su confianza a `untrusted-ai-output`
+   *   (compatibilidad con datos previos sin otorgar confianza a aprobaciones sin evidencia).
+   */
+  private normalizeHistoricalTrust(state: GrossieState): void {
+    const approvals = state.approvals ?? [];
+    const tasks = state.tasks ?? [];
+    const agentIds = (state.agents ?? AGENTS).map(a => a.id);
+
+    for (const entry of state.memoryEntries ?? []) {
+      if (isAuthorizedMemoryEntry(entry, approvals, tasks, agentIds)) {
+        markStoreAuthorizedMemory(entry);
+      } else if (entry.provenance && entry.provenance.trust === "user-approved") {
+        entry.provenance = {
+          ...entry.provenance,
+          trust: "untrusted-ai-output"
+        };
+      }
+    }
+
+    for (const cp of state.checkpoints ?? []) {
+      if (cp.verificationPassed === true) {
+        const hasVerifiedTests =
+          Array.isArray(cp.testResults) &&
+          cp.testResults.length > 0 &&
+          cp.testResults.every(r => isVerifiedTestResult(r) && r.passed === true && r.exitCode === 0);
+        if (!hasVerifiedTests) {
+          cp.verificationPassed = null;
+        }
+      }
+    }
   }
 
   async init(): Promise<void> {
@@ -160,9 +267,12 @@ export class Store implements MemoryStore {
       const validState = parsed as GrossieState;
       this.data = {
         ...validState,
+        approvals: Array.isArray(validState.approvals) ? validState.approvals : [],
         memoryEntries: Array.isArray(validState.memoryEntries) ? validState.memoryEntries : [],
-        checkpoints: Array.isArray(validState.checkpoints) ? validState.checkpoints : []
+        checkpoints: Array.isArray(validState.checkpoints) ? validState.checkpoints : [],
+        verificationResults: Array.isArray(validState.verificationResults) ? validState.verificationResults : []
       };
+      this.normalizeHistoricalTrust(this.data);
     } catch (e: unknown) {
       const err = e as NodeJS.ErrnoException;
       if (err.code === "ENOENT") {
@@ -183,26 +293,82 @@ export class Store implements MemoryStore {
       }
     }
 
-    // Una caída o reinicio no puede dejar una tarea marcada como running eternamente.
-    // Se recuperan como interrupted sin auto-ejecución inmediata.
-    let recovered = false;
+    // M-2 / M-5: Recuperación supervisada tras caída o reinicio sin pérdida de evidencia histórica.
     const affectedMissions = new Set<string>();
     for (const t of this.data!.tasks) {
       if (t.status === "running") {
-        t.status = "interrupted";
-        t.error = "Proceso interrumpido; revisar antes de reintentar.";
-        recovered = true;
         affectedMissions.add(t.missionId);
       }
     }
 
-    if (recovered) {
-      await this.save();
+    if (affectedMissions.size > 0) {
+      // 1. Leer primero el checkpoint físico anterior de cada misión afectada ANTES de alterar nada
+      const previousCheckpoints = new Map<string, ContextCheckpoint>();
       for (const mId of affectedMissions) {
         try {
-          const cp = buildCheckpointFromState(this.snapshot(), mId);
-          await this.saveCheckpoint(cp);
-        } catch { /* ignore */ }
+          const prev = await this.readRawLatestCheckpointFromDisk(mId);
+          if (prev) previousCheckpoints.set(mId, prev);
+        } catch {
+          // Si no existía checkpoint previo en disco, continuar de forma segura
+        }
+      }
+
+      // 2. Convertir las tareas `running` en `interrupted` sin auto-ejecución
+      for (const t of this.data!.tasks) {
+        if (t.status === "running") {
+          t.status = "interrupted";
+          t.error = "Proceso interrumpido; revisar antes de reintentar.";
+        }
+      }
+      await this.save();
+
+      // 3, 4, 5, 6 y 7. Generar checkpoint de recuperación preservando el histórico y su evidencia original
+      for (const mId of affectedMissions) {
+        try {
+          const prevCp = previousCheckpoints.get(mId) ?? null;
+          let historicalEvidence: CheckpointHistoricalEvidence | null = null;
+
+          if (prevCp) {
+            // Preservar el archivo histórico individual `<prevCp.id>.json` si aún no existía por separado
+            try {
+              const prevFile = await this.resolveCheckpointFile(`${prevCp.id}.json`);
+              await fs.access(prevFile).catch(async () => {
+                await this.atomicWrite(prevFile, JSON.stringify(prevCp, null, 2));
+              });
+            } catch { /* ignore */ }
+
+            historicalEvidence = {
+              fromCheckpointId: prevCp.id,
+              capturedAt: prevCp.createdAt,
+              baseGitSha: prevCp.baseGitSha,
+              headGitSha: prevCp.headGitSha,
+              modifiedFiles: Array.isArray(prevCp.modifiedFiles) ? [...prevCp.modifiedFiles] : [],
+              workspaceStatus: prevCp.workspaceStatus ?? null,
+              ...(prevCp.testResults ? { testResults: structuredClone(prevCp.testResults) } : {}),
+              verificationPassed: prevCp.verificationPassed,
+              provenance: structuredClone(prevCp.provenance)
+            };
+          }
+
+          // Mantener SHA, archivos y resultados históricos identificados con su fecha y procedencia;
+          // verificationPassed se establece en null en el checkpoint de recuperación para NO presentar
+          // una verificación antigua como si se hubiera vuelto a ejecutar tras la caída.
+          const recoveryCp = buildCheckpointFromState(this.snapshot(), mId, {
+            previousCheckpointId: prevCp?.id ?? null,
+            recoveredFromCheckpointAt: prevCp?.createdAt ?? null,
+            baseGitSha: prevCp?.baseGitSha ?? null,
+            headGitSha: prevCp?.headGitSha ?? null,
+            modifiedFiles: prevCp?.modifiedFiles ? [...prevCp.modifiedFiles] : [],
+            workspaceStatus: prevCp?.workspaceStatus ?? null,
+            testResults: prevCp?.testResults ? structuredClone(prevCp.testResults) : undefined,
+            verificationPassed: null,
+            historicalEvidence
+          });
+
+          await this.saveCheckpoint(recoveryCp);
+        } catch {
+          // 7. Si falla la generación del checkpoint de recuperación, no se sobrescribe ni elimina el anterior
+        }
       }
     }
   }
@@ -313,16 +479,305 @@ export class Store implements MemoryStore {
     return ev;
   }
 
+  // --- Flujo verificable de aprobaciones humanas (M-3) ---
+
+  async requestApproval(params: {
+    taskId: string;
+    missionId: string;
+    agentId: string;
+    action: ApprovalActionType;
+    summary: string;
+    targetPaths?: string[];
+  }): Promise<ApprovalRequest> {
+    if (
+      !isSafeIdentifier(params.taskId) ||
+      !isSafeIdentifier(params.missionId) ||
+      !isSafeIdentifier(params.agentId)
+    ) {
+      throw new Error("Identificadores inválidos en solicitud de aprobación");
+    }
+    if (typeof params.summary !== "string" || !params.summary.trim()) {
+      throw new Error("El resumen de la solicitud de aprobación es obligatorio");
+    }
+
+    let created!: ApprovalRequest;
+    await this.change(s => {
+      const task = s.tasks.find(t => t.id === params.taskId && t.missionId === params.missionId);
+      if (!task) {
+        throw new Error("No existe la tarea o misión asociada a la solicitud de aprobación");
+      }
+      s.approvals = s.approvals || [];
+      created = {
+        id: randomUUID(),
+        taskId: params.taskId,
+        missionId: params.missionId,
+        agentId: params.agentId,
+        action: params.action,
+        summary: redactSecrets(params.summary.trim()).slice(0, 1000),
+        ...(params.targetPaths ? { targetPaths: params.targetPaths.slice(0, 50) } : {}),
+        status: "pending",
+        requestedAt: new Date().toISOString(),
+        resolvedAt: null,
+        resolvedBy: null,
+        reason: null
+      };
+      s.approvals.push(created);
+      this.event(s, "approval.requested", `Aprobación solicitada (${params.action}) para tarea: ${task.title}`, task.id);
+    });
+    return created;
+  }
+
+  async resolveApproval(
+    approvalId: string,
+    decision: {
+      approved: boolean;
+      resolvedBy: string;
+      reason?: string;
+    }
+  ): Promise<ApprovalRequest> {
+    if (!isSafeIdentifier(approvalId)) {
+      throw new Error("Identificador de aprobación inválido");
+    }
+    const agentIds = (this.data?.agents ?? AGENTS).map(a => a.id);
+    if (isDisallowedHumanIdentity(decision.resolvedBy, agentIds)) {
+      throw new Error("Se requiere un identificador de aprobador humano válido (no un agente, proveedor ni el sistema)");
+    }
+
+    let updated!: ApprovalRequest;
+    await this.change(s => {
+      s.approvals = s.approvals || [];
+      const req = s.approvals.find(a => a.id === approvalId);
+      if (!req) {
+        throw new Error(`Solicitud de aprobación inexistente: ${approvalId}`);
+      }
+      if (req.status !== "pending") {
+        throw new Error(`La solicitud de aprobación ${approvalId} ya fue resuelta con estado: ${req.status}`);
+      }
+      req.status = decision.approved ? "approved" : "rejected";
+      req.resolvedAt = new Date().toISOString();
+      req.resolvedBy = decision.resolvedBy.trim();
+      req.reason = decision.reason ? redactSecrets(decision.reason.trim()).slice(0, 500) : null;
+      updated = structuredClone(req);
+      this.event(
+        s,
+        decision.approved ? "approval.approved" : "approval.rejected",
+        `Aprobación ${req.status} por ${req.resolvedBy} (${req.action})`,
+        req.taskId
+      );
+    });
+    return updated;
+  }
+
+  // --- Registro de ejecuciones de verificación confiables (M-3) ---
+
+  async recordVerificationResult(input: {
+    id?: string;
+    missionId: string;
+    taskId?: string | null;
+    checks: VerificationCheck[];
+    evaluatedAt?: string;
+    blockingIssues?: string[];
+  }): Promise<VerificationResult> {
+    if (!isSafeIdentifier(input.missionId)) {
+      throw new Error("Identificador de misión inválido en verificación");
+    }
+    if (input.id !== undefined && !isSafeIdentifier(input.id)) {
+      throw new Error("Identificador de verificación inválido");
+    }
+    if (input.taskId !== undefined && input.taskId !== null && !isSafeIdentifier(input.taskId)) {
+      throw new Error("Identificador de tarea inválido en verificación");
+    }
+    if (!Array.isArray(input.checks) || input.checks.length === 0) {
+      throw new Error("Se requiere al menos un VerificationCheck ejecutado para registrar verificación");
+    }
+    for (const c of input.checks) {
+      if (
+        !c ||
+        typeof c.command !== "string" ||
+        !c.command.trim() ||
+        typeof c.exitCode !== "number" ||
+        !Number.isInteger(c.exitCode) ||
+        typeof c.passed !== "boolean" ||
+        (c.passed === true && c.exitCode !== 0)
+      ) {
+        throw new Error("Cada VerificationCheck requiere comando ejecutado, exitCode entero y exitCode === 0 si passed === true");
+      }
+    }
+
+    let recorded!: VerificationResult;
+    await this.change(s => {
+      if (!s.missions.some(m => m.id === input.missionId)) {
+        throw new Error(`Misión inexistente: ${input.missionId}`);
+      }
+      const now = input.evaluatedAt || new Date().toISOString();
+      const passed = input.checks.every(c => c.passed === true && c.exitCode === 0);
+      recorded = {
+        id: input.id ?? randomUUID(),
+        missionId: input.missionId,
+        taskId: input.taskId ?? null,
+        passed,
+        checks: input.checks.map(c => ({
+          kind: c.kind,
+          command: redactSecrets(c.command!.trim()),
+          passed: c.passed === true && c.exitCode === 0,
+          exitCode: c.exitCode,
+          durationMs: Math.max(0, Number(c.durationMs) || 0),
+          summary: redactSecrets(c.summary || c.kind)
+        })),
+        evaluatedAt: now,
+        blockingIssues: (input.blockingIssues ?? []).map(b => redactSecrets(b)),
+        provenance: {
+          sourceType: "verifier",
+          producerId: "grossie-verifier",
+          providerId: null,
+          effectiveModel: null,
+          trust: "verified-check",
+          recordedAt: now
+        }
+      };
+      s.verificationResults = s.verificationResults || [];
+      s.verificationResults.push(recorded);
+      this.event(
+        s,
+        "verification.recorded",
+        `Verificación registrada para misión ${input.missionId}: ${passed ? "PASSED" : "FAILED"}`
+      );
+    });
+    return recorded;
+  }
+
   // --- Implementación de MemoryStore ---
+
+  private getAuthorizedDecisionsForProject(projectId: string): string[] {
+    const decisions: string[] = [];
+    const proj = this.data?.projects.find(p => p.id === projectId);
+    if (proj && proj.memory.trim()) {
+      decisions.push(redactSecrets(proj.memory.trim()));
+    }
+    const approvals = this.data?.approvals ?? [];
+    const tasks = this.data?.tasks ?? [];
+    const agentIds = (this.data?.agents ?? AGENTS).map(a => a.id);
+    for (const m of this.data?.memoryEntries ?? []) {
+      if (m.projectId === projectId && isAuthorizedMemoryEntry(m, approvals, tasks, agentIds)) {
+        const clean = redactSecrets(m.content.trim());
+        if (clean && !decisions.includes(clean)) {
+          decisions.push(clean);
+        }
+      }
+    }
+    return decisions;
+  }
+
+  private getVerifiedTestResultsForMission(missionId: string): {
+    results: CheckpointTestResult[];
+    verificationPassed: boolean | null;
+  } {
+    const verifications = (this.data?.verificationResults ?? []).filter(
+      v =>
+        v.missionId === missionId &&
+        v.provenance?.sourceType === "verifier" &&
+        v.provenance?.trust === "verified-check" &&
+        Array.isArray(v.checks) &&
+        v.checks.length > 0
+    );
+    if (verifications.length === 0) {
+      return { results: [], verificationPassed: null };
+    }
+    const latest = verifications[verifications.length - 1];
+    const results: CheckpointTestResult[] = latest.checks.map(c => ({
+      suite: `${c.kind}: ${c.summary}`,
+      passed: c.passed === true && c.exitCode === 0,
+      details: c.command ? `cmd=${c.command} exit=${String(c.exitCode)}` : undefined,
+      verificationId: latest.id,
+      runId: latest.id,
+      command: c.command,
+      exitCode: c.exitCode,
+      durationMs: c.durationMs,
+      evaluatedAt: latest.evaluatedAt,
+      provenance: latest.provenance ?? null
+    }));
+    const verificationPassed = results.every(r => r.passed === true && r.exitCode === 0);
+    return { results, verificationPassed };
+  }
+
+  private sanitizeAndAuthorizeCheckpoint(cp: ContextCheckpoint): ContextCheckpoint {
+    const authorizedDecisions = this.getAuthorizedDecisionsForProject(cp.projectId);
+    const verifiedTests = this.getVerifiedTestResultsForMission(cp.missionId);
+
+    const unverifiedDecisions: string[] = Array.isArray(cp.unverifiedDecisions)
+      ? [...cp.unverifiedDecisions]
+      : [];
+
+    for (const d of Array.isArray(cp.approvedDecisions) ? cp.approvedDecisions : []) {
+      if (typeof d !== "string") continue;
+      const trimmed = redactSecrets(d).trim();
+      if (!trimmed) continue;
+      const isAuthorized = authorizedDecisions.some(
+        auth => auth === trimmed || auth.includes(trimmed) || trimmed.includes(auth)
+      );
+      if (!isAuthorized && !unverifiedDecisions.includes(trimmed)) {
+        unverifiedDecisions.push(trimmed);
+      }
+    }
+
+    // Si es un checkpoint de recuperación tras interrupción, verificationPassed se mantiene en null
+    // para no presentar evidencia histórica como una verificación re-ejecutada.
+    const isRecoveryCheckpoint = Boolean(cp.recoveredFromCheckpointAt || cp.historicalEvidence);
+    const rawTests = Array.isArray(cp.testResults) ? cp.testResults : [];
+    const hasExplicitFailure = cp.verificationPassed === false || rawTests.some(r => r && r.passed === false);
+
+    let effectiveVerificationPassed: boolean | null = null;
+    if (hasExplicitFailure) {
+      effectiveVerificationPassed = false;
+    } else if (!isRecoveryCheckpoint && verifiedTests.verificationPassed === true) {
+      effectiveVerificationPassed = true;
+    }
+
+    const sanitized: ContextCheckpoint = {
+      ...cp,
+      approvedDecisions: [...authorizedDecisions],
+      ...(unverifiedDecisions.length > 0 ? { unverifiedDecisions } : {}),
+      verificationPassed: effectiveVerificationPassed
+    };
+
+    return markStoreAuthorizedCheckpoint(sanitized, {
+      authorizedDecisions,
+      verifiedTestResults: verifiedTests.results,
+      verificationPassed: effectiveVerificationPassed
+    });
+  }
+
+  private getHandoffOptionsForCheckpoint(cp: ContextCheckpoint): BuildHandoffOptions {
+    const authorizedDecisions = this.getAuthorizedDecisionsForProject(cp.projectId);
+    const verifiedTests = this.getVerifiedTestResultsForMission(cp.missionId);
+    const isRecoveryCheckpoint = Boolean(cp.recoveredFromCheckpointAt || cp.historicalEvidence);
+    const rawTests = Array.isArray(cp.testResults) ? cp.testResults : [];
+    const hasExplicitFailure = cp.verificationPassed === false || rawTests.some(r => r && r.passed === false);
+
+    return {
+      approvals: this.data?.approvals ?? [],
+      authorizedDecisions,
+      verifiedTestResults: verifiedTests.results,
+      verificationPassed: hasExplicitFailure
+        ? false
+        : isRecoveryCheckpoint
+          ? null
+          : verifiedTests.verificationPassed
+    };
+  }
 
   async getApprovedMemory(projectId: string): Promise<MemoryEntry[]> {
     if (!isSafeIdentifier(projectId)) {
       throw new Error("Identificador de proyecto inválido");
     }
     const all = this.data?.memoryEntries || [];
-    return all.filter(
-      m => m.projectId === projectId && validateMemoryEntry(m).valid && m.provenance.trust === "user-approved"
-    );
+    const approvals = this.data?.approvals ?? [];
+    const tasks = this.data?.tasks ?? [];
+    const agentIds = (this.data?.agents ?? AGENTS).map(a => a.id);
+
+    return all
+      .filter(m => m.projectId === projectId && isAuthorizedMemoryEntry(m, approvals, tasks, agentIds))
+      .map(m => markStoreAuthorizedMemory(structuredClone(m)));
   }
 
   async appendMemoryEntry(entry: MemoryEntry): Promise<void> {
@@ -330,20 +785,33 @@ export class Store implements MemoryStore {
     if (!check.valid) {
       throw new Error(`MemoryEntry inválida: ${check.reason}`);
     }
+    const approvals = this.data?.approvals ?? [];
+    const tasks = this.data?.tasks ?? [];
+    const agentIds = (this.data?.agents ?? AGENTS).map(a => a.id);
+
+    if (entry.provenance.trust === "user-approved") {
+      if (!isAuthorizedMemoryEntry(entry, approvals, tasks, agentIds)) {
+        throw new Error(
+          "MemoryEntry rechazada: no existe una ApprovalRequest aprobada y verificable en Store para otorgar trust 'user-approved'"
+        );
+      }
+    }
+
     const safeEntry = redactDeep(entry);
     await this.change(s => {
       s.memoryEntries = s.memoryEntries || [];
-      s.memoryEntries.push(safeEntry);
-      if (safeEntry.provenance.trust === "user-approved" && safeEntry.provenance.sourceType === "user") {
-        const p = s.projects.find(proj => proj.id === safeEntry.projectId);
+      const storedEntry = markStoreAuthorizedMemory(safeEntry);
+      s.memoryEntries.push(storedEntry);
+      if (isAuthorizedMemoryEntry(storedEntry, s.approvals ?? [], s.tasks, (s.agents ?? AGENTS).map(a => a.id))) {
+        const p = s.projects.find(proj => proj.id === storedEntry.projectId);
         if (p) {
-          const note = `\n\n[${safeEntry.category}] ${safeEntry.title}\n${safeEntry.content.slice(0, 1200)}`;
-          if (p.memory.length + note.length <= 12000 && !p.memory.includes(safeEntry.title)) {
+          const note = `\n\n[${storedEntry.category}] ${storedEntry.title}\n${storedEntry.content.slice(0, 1200)}`;
+          if (p.memory.length + note.length <= 12000 && !p.memory.includes(storedEntry.title)) {
             p.memory += note;
           }
         }
       }
-      this.event(s, "memory.updated", `Memoria actualizada: ${safeEntry.title}`);
+      this.event(s, "memory.updated", `Memoria actualizada: ${storedEntry.title}`);
     });
   }
 
@@ -351,18 +819,19 @@ export class Store implements MemoryStore {
     taskId: string,
     approvedBy: string,
     category: MemoryCategory,
-    summary?: string
+    summary?: string,
+    approvalId?: string
   ): Promise<MemoryEntry> {
     if (!isSafeIdentifier(taskId)) {
       throw new Error("Identificador de tarea inválido");
     }
+    if (approvalId !== undefined && !isSafeIdentifier(approvalId)) {
+      throw new Error("Identificador de aprobación inválido");
+    }
+    const agentIds = (this.data?.agents ?? AGENTS).map(a => a.id);
     const approver = typeof approvedBy === "string" ? approvedBy.trim() : "";
-    if (
-      approver.length < 2 ||
-      AGENTS.some(a => a.id.toLowerCase() === approver.toLowerCase()) ||
-      approver.toLowerCase().startsWith("grossie-")
-    ) {
-      throw new Error("Se requiere un identificador de aprobador humano válido (no un agente ni el sistema)");
+    if (isDisallowedHumanIdentity(approver, agentIds)) {
+      throw new Error("Se requiere un identificador de aprobador humano válido (no un agente, proveedor ni el sistema)");
     }
 
     let createdEntry!: MemoryEntry;
@@ -370,13 +839,53 @@ export class Store implements MemoryStore {
     await this.change(s => {
       const task = s.tasks.find(t => t.id === taskId);
       if (!task || task.status !== "completed" || !task.output) {
-        throw new Error("No hay resultado completado aprobado para incorporar a la memoria");
+        throw new Error("No hay resultado completado disponible para incorporar a la memoria");
       }
       const mission = s.missions.find(m => m.id === task.missionId);
       const project = s.projects.find(p => p.id === mission?.projectId);
       if (!mission || !project) throw new Error("Misión o proyecto inexistente");
 
+      const approvals = s.approvals || [];
+      const candidates = approvalId
+        ? approvals.filter(a => a.id === approvalId)
+        : approvals.filter(a => a.taskId === taskId && a.action === "memory-promotion");
+
+      if (candidates.length === 0) {
+        throw new Error(
+          "Promoción bloqueada: no existe una solicitud de aprobación (ApprovalRequest) registrada para esta tarea"
+        );
+      }
+
+      const matchingApproval = candidates[candidates.length - 1];
+      if (matchingApproval.status === "pending") {
+        throw new Error(
+          "Promoción bloqueada: la solicitud de aprobación se encuentra pendiente (pending) de resolución humana"
+        );
+      }
+      if (matchingApproval.status !== "approved") {
+        throw new Error(
+          `Promoción bloqueada: la solicitud de aprobación fue rechazada o no está aprobada (estado: ${matchingApproval.status})`
+        );
+      }
+      if (
+        matchingApproval.action !== "memory-promotion" ||
+        matchingApproval.taskId !== task.id ||
+        matchingApproval.missionId !== mission.id
+      ) {
+        throw new Error("Promoción bloqueada: la aprobación no corresponde a la tarea, misión o acción solicitada");
+      }
+      if (
+        !matchingApproval.resolvedBy ||
+        matchingApproval.resolvedBy.trim() !== approver ||
+        !matchingApproval.resolvedAt
+      ) {
+        throw new Error(
+          "Promoción bloqueada: la identidad aprobadora no coincide con quien resolvió la ApprovalRequest"
+        );
+      }
+
       const content = redactSecrets(summary || task.output).slice(0, 5000);
+      const now = new Date().toISOString();
       const candidateEntry: MemoryEntry = {
         id: randomUUID(),
         projectId: project.id,
@@ -385,66 +894,106 @@ export class Store implements MemoryStore {
         category,
         title: task.title,
         content,
+        approvalId: matchingApproval.id,
+        approvalReceipt: {
+          approvalId: matchingApproval.id,
+          taskId: task.id,
+          missionId: mission.id,
+          action: "memory-promotion",
+          status: "approved",
+          requestedAt: matchingApproval.requestedAt,
+          resolvedAt: matchingApproval.resolvedAt,
+          resolvedBy: matchingApproval.resolvedBy
+        },
         provenance: {
           sourceType: "user",
           producerId: approver,
           providerId: null,
           effectiveModel: null,
           trust: "user-approved",
-          recordedAt: new Date().toISOString()
+          recordedAt: now
         },
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
+        createdAt: now,
+        updatedAt: now
       };
 
-      const check = validateMemoryEntry(candidateEntry);
-      if (!check.valid) throw new Error(`Fallo al validar entrada promovida: ${check.reason}`);
-      createdEntry = candidateEntry;
+      if (!isAuthorizedMemoryEntry(candidateEntry, approvals, s.tasks, agentIds)) {
+        throw new Error("Fallo al verificar la autorización de la entrada promovida");
+      }
 
+      createdEntry = markStoreAuthorizedMemory(candidateEntry);
       s.memoryEntries = s.memoryEntries || [];
       s.memoryEntries.push(createdEntry);
 
-      const note = `\n\n[${new Date().toISOString().slice(0, 10)}] ${task.title}\n${content.slice(0, 1200)}`;
+      const note = `\n\n[${now.slice(0, 10)}] ${task.title}\n${content.slice(0, 1200)}`;
       if (project.memory.length + note.length <= 12000) {
         project.memory += note;
       }
-      this.event(s, "memory.updated", `Hallazgo promovido por usuario (${approver}): ${task.title}`, task.id);
+      this.event(
+        s,
+        "memory.updated",
+        `Hallazgo promovido con aprobación verificada (${matchingApproval.id} por ${approver}): ${task.title}`,
+        task.id
+      );
     });
 
-    return createdEntry;
+    return markStoreAuthorizedMemory(structuredClone(createdEntry));
   }
 
   async saveCheckpoint(checkpoint: ContextCheckpoint): Promise<void> {
-    const valid = validateCheckpoint(checkpoint);
+    // M-3: Sanea decisiones y verificación contra el estado real de Store antes de validar y persistir
+    const sanitized = this.sanitizeAndAuthorizeCheckpoint(redactDeep(checkpoint));
+    const valid = validateCheckpoint(sanitized);
     if (!valid.valid) {
       throw new Error(`Checkpoint inválido: ${valid.reason}`);
     }
 
-    const safeCheckpoint = redactDeep(checkpoint);
     const p = this.queue.then(async () => {
-      const cpFile = await this.resolveCheckpointFile(`${safeCheckpoint.id}.json`);
-      const latestFile = await this.resolveCheckpointFile(`latest-${safeCheckpoint.missionId}.json`);
-      const payload = JSON.stringify(safeCheckpoint, null, 2);
+      const cpFile = await this.resolveCheckpointFile(`${sanitized.id}.json`);
+      const latestFile = await this.resolveCheckpointFile(`latest-${sanitized.missionId}.json`);
+      const payload = JSON.stringify(sanitized, null, 2);
 
+      // Escribir primero el archivo individual `<id>.json` y solo después actualizar `latest-<missionId>.json`
       await this.atomicWrite(cpFile, payload);
       await this.atomicWrite(latestFile, payload);
 
       if (this.data) {
         this.data.checkpoints = this.data.checkpoints || [];
-        const existingIdx = this.data.checkpoints.findIndex(c => c.id === safeCheckpoint.id);
+        const existingIdx = this.data.checkpoints.findIndex(c => c.id === sanitized.id);
         if (existingIdx >= 0) {
-          this.data.checkpoints[existingIdx] = safeCheckpoint;
+          this.data.checkpoints[existingIdx] = sanitized;
         } else {
-          this.data.checkpoints.push(safeCheckpoint);
+          this.data.checkpoints.push(sanitized);
         }
         this.data.checkpoints = this.data.checkpoints.slice(-50);
-        this.event(this.data, "checkpoint.saved", `Checkpoint guardado para misión: ${safeCheckpoint.missionObjective.slice(0, 80)}`);
+        this.event(this.data, "checkpoint.saved", `Checkpoint guardado para misión: ${sanitized.missionObjective.slice(0, 80)}`);
         await this.save();
       }
     });
 
     this.queue = p.catch(() => {});
     await p;
+  }
+
+  private async readRawLatestCheckpointFromDisk(missionId: string): Promise<ContextCheckpoint | null> {
+    if (!isSafeIdentifier(missionId)) return null;
+    try {
+      const latestFile = await this.resolveCheckpointFile(`latest-${missionId}.json`);
+      const raw = await fs.readFile(latestFile, "utf8");
+      const parsed = JSON.parse(raw) as ContextCheckpoint;
+      if (parsed && typeof parsed === "object" && parsed.missionId === missionId && isSafeIdentifier(parsed.id)) {
+        return parsed;
+      }
+    } catch {
+      // Fallback a memoria si no existe en disco
+    }
+    if (this.data?.checkpoints) {
+      const matches = this.data.checkpoints
+        .filter(c => c.missionId === missionId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      if (matches.length > 0) return structuredClone(matches[0]);
+    }
+    return null;
   }
 
   async getLatestCheckpoint(missionId: string): Promise<ContextCheckpoint | null> {
@@ -456,8 +1005,9 @@ export class Store implements MemoryStore {
       const latestFile = await this.resolveCheckpointFile(`latest-${missionId}.json`);
       const raw = await fs.readFile(latestFile, "utf8");
       const parsed = JSON.parse(raw) as ContextCheckpoint;
-      if (validateCheckpoint(parsed).valid && parsed.missionId === missionId) {
-        return parsed;
+      const sanitized = this.sanitizeAndAuthorizeCheckpoint(parsed);
+      if (validateCheckpoint(sanitized).valid && sanitized.missionId === missionId) {
+        return sanitized;
       }
     } catch {
       // Fallback a memoria si el archivo aún no existe
@@ -467,7 +1017,9 @@ export class Store implements MemoryStore {
       const matches = this.data.checkpoints
         .filter(c => c.missionId === missionId)
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      if (matches.length > 0) return structuredClone(matches[0]);
+      if (matches.length > 0) {
+        return this.sanitizeAndAuthorizeCheckpoint(structuredClone(matches[0]));
+      }
     }
     return null;
   }
@@ -481,8 +1033,9 @@ export class Store implements MemoryStore {
       const cpFile = await this.resolveCheckpointFile(`${checkpointId}.json`);
       const raw = await fs.readFile(cpFile, "utf8");
       const parsed = JSON.parse(raw) as ContextCheckpoint;
-      if (validateCheckpoint(parsed).valid && parsed.id === checkpointId) {
-        return parsed;
+      const sanitized = this.sanitizeAndAuthorizeCheckpoint(parsed);
+      if (validateCheckpoint(sanitized).valid && sanitized.id === checkpointId) {
+        return sanitized;
       }
     } catch {
       // Fallback a memoria
@@ -490,7 +1043,7 @@ export class Store implements MemoryStore {
 
     if (this.data?.checkpoints) {
       const found = this.data.checkpoints.find(c => c.id === checkpointId);
-      if (found) return structuredClone(found);
+      if (found) return this.sanitizeAndAuthorizeCheckpoint(structuredClone(found));
     }
     return null;
   }
@@ -499,20 +1052,20 @@ export class Store implements MemoryStore {
     if (!isSafeIdentifier(checkpointId)) {
       throw new Error("Identificador de checkpoint inválido");
     }
-    const cp = await this.getCheckpoint(checkpointId) ?? await this.getLatestCheckpoint(checkpointId);
+    const cp = (await this.getCheckpoint(checkpointId)) ?? (await this.getLatestCheckpoint(checkpointId));
     if (!cp) throw new Error(`Checkpoint inexistente: ${checkpointId}`);
     const memory = await this.getApprovedMemory(cp.projectId);
-    return formatHandoffMarkdown(cp, memory);
+    return formatHandoffMarkdown(cp, memory, this.getHandoffOptionsForCheckpoint(cp));
   }
 
   async exportCheckpointJson(checkpointId: string): Promise<string> {
     if (!isSafeIdentifier(checkpointId)) {
       throw new Error("Identificador de checkpoint inválido");
     }
-    const cp = await this.getCheckpoint(checkpointId) ?? await this.getLatestCheckpoint(checkpointId);
+    const cp = (await this.getCheckpoint(checkpointId)) ?? (await this.getLatestCheckpoint(checkpointId));
     if (!cp) throw new Error(`Checkpoint inexistente: ${checkpointId}`);
     const memory = await this.getApprovedMemory(cp.projectId);
-    return formatHandoffJson(cp, memory);
+    return formatHandoffJson(cp, memory, this.getHandoffOptionsForCheckpoint(cp));
   }
 
   async createCheckpointForMission(
@@ -535,27 +1088,45 @@ export class Store implements MemoryStore {
     const project = snap.projects.find(p => p.id === mission.projectId);
     if (!project) throw new Error(`Proyecto inexistente: ${mission.projectId}`);
 
+    const prevCp = await this.readRawLatestCheckpointFromDisk(missionId);
+
     // M-2: Inspeccionar el workspace real perteneciente al proyecto de la misión (no this.workspace)
     const wsCheck = await validateProjectWorkspace(project.workspace);
     const git = wsCheck.valid
       ? await inspectGitState(wsCheck.resolvedPath, options?.gitRunner)
       : { baseGitSha: null, headGitSha: null, clean: null, modifiedFiles: [], untrackedFiles: [] };
 
+    // M-3 (Sección 2): Impedir que parámetros externos sobrescriban un SHA real o el estado real de inspectGitState.
+    const effectiveHeadSha = git.headGitSha !== null ? git.headGitSha : (options?.headGitSha ?? prevCp?.headGitSha ?? null);
+    const effectiveBaseSha = prevCp?.baseGitSha ?? options?.baseGitSha ?? git.baseGitSha ?? effectiveHeadSha;
+    const effectiveModifiedFiles =
+      git.clean !== null && git.modifiedFiles.length > 0
+        ? git.modifiedFiles
+        : git.clean === true && !options?.modifiedFiles
+          ? []
+          : (options?.modifiedFiles ?? git.modifiedFiles);
+    const effectiveClean =
+      git.clean !== null
+        ? git.clean && effectiveModifiedFiles.length === 0 && git.untrackedFiles.length === 0
+        : null;
+
     const cp = buildCheckpointFromState(snap, missionId, {
-      baseGitSha: options?.baseGitSha ?? git.baseGitSha,
-      headGitSha: options?.headGitSha ?? git.headGitSha,
-      modifiedFiles: options?.modifiedFiles ?? git.modifiedFiles,
+      previousCheckpointId: prevCp?.id ?? null,
+      baseGitSha: effectiveBaseSha,
+      headGitSha: effectiveHeadSha,
+      modifiedFiles: effectiveModifiedFiles,
       testResults: options?.testResults,
       workspaceStatus: {
-        clean: git.clean,
+        clean: effectiveClean,
         untrackedFiles: git.untrackedFiles,
-        modifiedFiles: git.modifiedFiles
+        modifiedFiles: effectiveModifiedFiles
       },
       verificationPassed: options?.verificationPassed
     });
 
-    await this.saveCheckpoint(cp);
-    return cp;
+    const authorizedCp = this.sanitizeAndAuthorizeCheckpoint(cp);
+    await this.saveCheckpoint(authorizedCp);
+    return authorizedCp;
   }
 }
 

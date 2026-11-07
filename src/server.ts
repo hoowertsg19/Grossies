@@ -210,10 +210,30 @@ const server = createServer(async (req, res) => {
     }
     const promotePath = route(pathname, /^\/api\/tasks\/([^/]+)\/promote-memory$/);
     if (req.method === "POST" && promotePath) {
-      await body(req);
+      const data = await body(req);
       const taskId = requireSafeParam(promotePath[1]);
-      const entry = await store.promoteTaskFinding(taskId, "usuario", "architecture-decision");
-      return send(res, 200, { ok: true, memoryEntry: entry });
+      const s = store.snapshot();
+      const task = s.tasks.find(t => t.id === taskId);
+      if (!task || task.status !== "completed" || !task.output) {
+        throw new Error("No hay resultado completado disponible para solicitar promoción a memoria");
+      }
+      const existingPending = (s.approvals ?? []).find(
+        a => a.taskId === taskId && a.action === "memory-promotion" && a.status === "pending"
+      );
+      const pendingApproval = existingPending ?? await store.requestApproval({
+        taskId: task.id,
+        missionId: task.missionId,
+        agentId: task.agentId,
+        action: "memory-promotion",
+        summary: typeof data.summary === "string" && data.summary.trim() ? data.summary.trim() : task.title
+      });
+      // Política de fallo seguro (M-3 / dependencia GROS-20): no simular identidad humana ni auto-aprobar en HTTP.
+      return send(res, 403, {
+        ok: false,
+        status: "pending",
+        approvalId: pendingApproval.id,
+        error: "Promoción bloqueada por política de fallo seguro: se requiere autenticación y aprobación humana verificable (dependencia GROS-20). La solicitud quedó en estado pending."
+      });
     }
     const retryPath = route(pathname, /^\/api\/tasks\/([^/]+)\/retry$/);
     if (req.method === "POST" && retryPath) {

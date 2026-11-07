@@ -1,4 +1,4 @@
-import type { Provenance, StructuredError, TaskStatus } from "./common.ts";
+import type { ApprovalActionType, Provenance, StructuredError, TaskStatus } from "./common.ts";
 
 /** Categoría semántica de un registro en la memoria del proyecto. */
 export type MemoryCategory =
@@ -7,6 +7,18 @@ export type MemoryCategory =
   | "constraint"
   | "risk"
   | "handoff-note";
+
+/** Evidencia verificable vinculada a una solicitud de aprobación humana resuelta. */
+export interface ApprovalReceipt {
+  approvalId: string;
+  taskId: string;
+  missionId: string;
+  action: ApprovalActionType;
+  status: "approved";
+  requestedAt: string;
+  resolvedAt: string;
+  resolvedBy: string;
+}
 
 /**
  * Unidad estructurada de memoria con procedencia explícita.
@@ -21,6 +33,8 @@ export interface MemoryEntry {
   title: string;
   content: string;
   provenance: Provenance;
+  approvalId?: string | null;
+  approvalReceipt?: ApprovalReceipt | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -50,6 +64,13 @@ export interface CheckpointTestResult {
   suite: string;
   passed: boolean;
   details?: string;
+  verificationId?: string | null;
+  runId?: string | null;
+  command?: string | null;
+  exitCode?: number | null;
+  durationMs?: number | null;
+  evaluatedAt?: string | null;
+  provenance?: Provenance | null;
 }
 
 /** Estado comprobable del árbol de trabajo de Git. */
@@ -57,6 +78,19 @@ export interface CheckpointWorkspaceStatus {
   clean: boolean | null;
   untrackedFiles: string[];
   modifiedFiles: string[];
+}
+
+/** Evidencia histórica preservada cuando un checkpoint se recupera tras una interrupción. */
+export interface CheckpointHistoricalEvidence {
+  fromCheckpointId: string;
+  capturedAt: string;
+  baseGitSha: string | null;
+  headGitSha: string | null;
+  modifiedFiles: string[];
+  workspaceStatus?: CheckpointWorkspaceStatus | null;
+  testResults?: CheckpointTestResult[];
+  verificationPassed?: boolean | null;
+  provenance: Provenance;
 }
 
 /**
@@ -71,16 +105,20 @@ export interface ContextCheckpoint {
   missionId: string;
   missionObjective: string;
   createdAt: string;
+  previousCheckpointId?: string | null;
+  recoveredFromCheckpointAt?: string | null;
   baseGitSha: string | null;
   headGitSha: string | null;
   worktreePath: string | null;
   modifiedFiles: string[];
   approvedDecisions: string[];
+  unverifiedDecisions?: string[];
   taskSummaries: CheckpointTaskSummary[];
   pendingTaskIds: string[];
   verificationPassed: boolean | null;
   testResults?: CheckpointTestResult[];
   workspaceStatus?: CheckpointWorkspaceStatus | null;
+  historicalEvidence?: CheckpointHistoricalEvidence | null;
   nextRecommendedAction: string;
   provenance: Provenance;
 }
@@ -95,7 +133,8 @@ export interface MemoryStore {
     taskId: string,
     approvedBy: string,
     category: MemoryCategory,
-    summary?: string
+    summary?: string,
+    approvalId?: string
   ): Promise<MemoryEntry>;
   saveCheckpoint(checkpoint: ContextCheckpoint): Promise<void>;
   getLatestCheckpoint(missionId: string): Promise<ContextCheckpoint | null>;

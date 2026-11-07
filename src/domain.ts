@@ -1,4 +1,6 @@
+import type { ApprovalRequest } from "./contracts/common.ts";
 import type { ContextCheckpoint, MemoryEntry } from "./contracts/memory.ts";
+import type { VerificationResult } from "./contracts/orchestration.ts";
 
 export type TaskStatus = "pending" | "running" | "completed" | "failed" | "interrupted";
 export type Engine = "codex" | "opencode" | "manual";
@@ -54,8 +56,10 @@ export interface GrossieState {
   missions: Mission[];
   tasks: Task[];
   events: EventLog[];
+  approvals?: ApprovalRequest[];
   memoryEntries?: MemoryEntry[];
   checkpoints?: ContextCheckpoint[];
+  verificationResults?: VerificationResult[];
 }
 export const AGENTS: Agent[] = [
   { id: "astra", name: "Astra", role: "director", engine: "codex", preferredModel: null, enabled: false, visual: "violet" },

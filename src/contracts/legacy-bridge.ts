@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { Agent as LegacyAgent, GrossieState, Task as LegacyTask } from "../domain.ts";
 import type { Provenance, TaskStatus } from "./common.ts";
-import type { CheckpointTaskSummary, CheckpointTestResult, CheckpointWorkspaceStatus, ContextCheckpoint } from "./memory.ts";
+import type {
+  CheckpointHistoricalEvidence,
+  CheckpointTaskSummary,
+  CheckpointTestResult,
+  CheckpointWorkspaceStatus,
+  ContextCheckpoint
+} from "./memory.ts";
 import type { Agent, Task } from "./orchestration.ts";
 import { createStructuredError, DEFAULT_RETRY_POLICY } from "./validators.ts";
 
@@ -106,6 +112,10 @@ export function buildCheckpointFromState(
     testResults?: CheckpointTestResult[];
     workspaceStatus?: CheckpointWorkspaceStatus | null;
     verificationPassed?: boolean | null;
+    previousCheckpointId?: string | null;
+    recoveredFromCheckpointAt?: string | null;
+    historicalEvidence?: CheckpointHistoricalEvidence | null;
+    unverifiedDecisions?: string[];
   }
 ): ContextCheckpoint {
   const mission = state.missions.find(m => m.id === missionId);
@@ -128,11 +138,52 @@ export function buildCheckpointFromState(
     ? `Supervisar tarea ${requiresAttention.status}: ${requiresAttention.title}`
     : nextPending?.title ?? "Revisar resultados de la misión";
 
-  // M-3: verificationPassed nunca puede ser true sin evidencia verificable en testResults.
-  const hasTestResults = Array.isArray(options?.testResults) && options.testResults.length > 0;
-  const verificationPassed = hasTestResults
-    ? options!.testResults!.every(r => r.passed === true)
-    : (options?.verificationPassed === false ? false : null);
+  // M-3: verificationPassed NUNCA puede calcularse como true simplemente a partir de un JSON suministrado.
+  // Exige evidencia emitida y registrada en state.verificationResults por el verificador con exitCode === 0.
+  const recordedVerifications = Array.isArray(state.verificationResults)
+    ? state.verificationResults.filter(
+        v =>
+          v.missionId === missionId &&
+          v.provenance?.sourceType === "verifier" &&
+          v.provenance?.trust === "verified-check" &&
+          Array.isArray(v.checks) &&
+          v.checks.length > 0
+      )
+    : [];
+  const latestRecordedVerification = recordedVerifications.length > 0
+    ? recordedVerifications[recordedVerifications.length - 1]
+    : null;
+
+  const recordedChecksAsResults: CheckpointTestResult[] | undefined = latestRecordedVerification
+    ? latestRecordedVerification.checks.map(c => ({
+        suite: `${c.kind}: ${c.summary}`,
+        passed: c.passed === true && c.exitCode === 0,
+        details: c.command ? `cmd=${c.command} exit=${String(c.exitCode)}` : undefined,
+        verificationId: latestRecordedVerification.id,
+        runId: latestRecordedVerification.id,
+        command: c.command,
+        exitCode: c.exitCode,
+        durationMs: c.durationMs,
+        evaluatedAt: latestRecordedVerification.evaluatedAt,
+        provenance: latestRecordedVerification.provenance ?? null
+      }))
+    : undefined;
+
+  const effectiveTestResults = recordedChecksAsResults ?? options?.testResults;
+  const hasExplicitFailure =
+    options?.verificationPassed === false ||
+    (Array.isArray(effectiveTestResults) && effectiveTestResults.some(r => r.passed === false));
+
+  let verificationPassed: boolean | null = null;
+  if (hasExplicitFailure) {
+    verificationPassed = false;
+  } else if (
+    latestRecordedVerification &&
+    options?.verificationPassed !== null &&
+    latestRecordedVerification.checks.every(c => c.passed === true && c.exitCode === 0)
+  ) {
+    verificationPassed = true;
+  }
 
   return {
     id: randomUUID(),
@@ -141,16 +192,22 @@ export function buildCheckpointFromState(
     missionId: mission.id,
     missionObjective: mission.objective,
     createdAt: now,
+    ...(options?.previousCheckpointId !== undefined ? { previousCheckpointId: options.previousCheckpointId } : {}),
+    ...(options?.recoveredFromCheckpointAt !== undefined ? { recoveredFromCheckpointAt: options.recoveredFromCheckpointAt } : {}),
     baseGitSha: options?.baseGitSha ?? null,
     headGitSha: options?.headGitSha ?? null,
     worktreePath: null,
     modifiedFiles: options?.modifiedFiles ?? [],
     approvedDecisions: project.memory ? [project.memory] : [],
+    ...(options?.unverifiedDecisions && options.unverifiedDecisions.length > 0
+      ? { unverifiedDecisions: options.unverifiedDecisions }
+      : {}),
     taskSummaries: missionTasks.map(t => summarizeCheckpointTask(t)),
     pendingTaskIds: missionTasks.filter(t => t.status === "pending").map(t => t.id),
     verificationPassed,
-    ...(options?.testResults ? { testResults: options.testResults } : {}),
+    ...(effectiveTestResults ? { testResults: effectiveTestResults } : {}),
     ...(options?.workspaceStatus !== undefined ? { workspaceStatus: options.workspaceStatus } : {}),
+    ...(options?.historicalEvidence !== undefined ? { historicalEvidence: options.historicalEvidence } : {}),
     nextRecommendedAction,
     provenance
   };

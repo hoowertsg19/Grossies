@@ -3,6 +3,7 @@ import type {
   ApprovalRequest,
   ApprovalStatus,
   PermissionScope,
+  Provenance,
   ProviderId,
   RetryPolicy,
   StructuredError,
@@ -82,6 +83,7 @@ export interface VerificationResult {
   checks: VerificationCheck[];
   evaluatedAt: string;
   blockingIssues: string[];
+  provenance?: Provenance;
 }
 
 /**
