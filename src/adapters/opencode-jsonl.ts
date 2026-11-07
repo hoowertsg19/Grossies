@@ -15,8 +15,11 @@ export const SAFE_OPENCODE_MODEL_ID =
   /^(?!.*\.\.)[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}\/[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}(?:#[a-zA-Z0-9][a-zA-Z0-9._-]{0,31})?$/;
 
 /**
- * Herramientas de escritura, edición, ejecución de comandos, subagentes, red, navegador,
- * preguntas interactivas o integraciones prohibidas en modo de solo lectura de Grossie (GROS-14).
+ * Herramientas de escritura, edición, ejecución de comandos, búsqueda indirecta, subagentes,
+ * red, navegador, preguntas interactivas o integraciones prohibidas en modo de solo lectura de Grossie (GROS-14).
+ * En el perfil estricto de GROS-14, las herramientas de búsqueda (grep, glob, list, codesearch)
+ * quedan bloqueadas para evitar la lectura indirecta de secretos o contenido no autorizado;
+ * únicamente se permite la herramienta de lectura segura de archivos (`read`).
  */
 export const FORBIDDEN_OPENCODE_TOOLS = new Set([
   "bash",
@@ -35,6 +38,10 @@ export const FORBIDDEN_OPENCODE_TOOLS = new Set([
   "delete_file",
   "rm",
   "mv",
+  "grep",
+  "glob",
+  "list",
+  "codesearch",
   "task",
   "subagent",
   "external_directory",
@@ -43,7 +50,8 @@ export const FORBIDDEN_OPENCODE_TOOLS = new Set([
   "browser",
   "question",
   "mcp",
-  "skill"
+  "skill",
+  "plugin"
 ]);
 
 const SENSITIVE_TARGET_PATTERNS: readonly RegExp[] = [
@@ -114,7 +122,9 @@ function isForbiddenToolName(toolName: string): boolean {
     normalized.startsWith("mcp:") ||
     normalized.startsWith("mcp/") ||
     normalized.startsWith("skill:") ||
-    normalized.startsWith("skill/")
+    normalized.startsWith("skill/") ||
+    normalized.startsWith("plugin:") ||
+    normalized.startsWith("plugin/")
   ) {
     return true;
   }
@@ -299,6 +309,9 @@ export function classifyOpenCodeErrorMessage(message: string): {
   }
   if (/unauthorized|unauthenticated|401|403|invalid.*api.*key|not logged in|missing.*credential/i.test(message)) {
     return { code: "EOPENCODE_AUTH", category: "auth", retryable: false };
+  }
+  if (/model.*(?:unavailable|not found|unknown|unsupported)|no.?route|unsupported.*model|unknown.*model/i.test(message)) {
+    return { code: "EMODEL_UNAVAILABLE", category: "provider-unavailable", retryable: false };
   }
   if (/permission|denied|forbidden|read-only|not allowed/i.test(message)) {
     return { code: "EPERMISSION_DENIED", category: "permission", retryable: false };

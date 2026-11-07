@@ -39,17 +39,16 @@ export interface OpenCodeV2Rule {
  * Reglas V2 de permisos de solo lectura para OpenCode 2.x.
  * En `@opencode/Permission`, las reglas se evalúan con `.findLast()`, por lo que:
  * 1. Se establece `*: deny` como base por defecto.
- * 2. Se habilitan únicamente herramientas de lectura segura del workspace (`read`, `grep`, `glob`, `list`, `codesearch`).
+ * 2. Se habilita únicamente la lectura de archivos del workspace (`read`), que en OpenCode 2.x
+ *    evalúa rutas y directorios mediante `FileAccess.authorizeRead`.
  * 3. Después de `read: *`, se colocan reglas `deny` explícitas para archivos sensibles (`.env`, claves, secretos, tokens).
- * 4. Al final se colocan reglas `deny` explícitas e incondicionales para escritura, shell, subagentes, directorios externos, red y preguntas interactivas.
+ * 4. Para evitar fugas indirectas de contenido sensible a través de herramientas de búsqueda (N-2),
+ *    se deniegan preventivamente `grep`, `glob`, `list` y `codesearch`.
+ * 5. Al final se colocan reglas `deny` explícitas e incondicionales para escritura, shell, subagentes, directorios externos, red y preguntas interactivas.
  */
 export const READONLY_OPENCODE_V2_PERMISSIONS: readonly OpenCodeV2Rule[] = [
   { action: "*", resource: "*", effect: "deny" },
   { action: "read", resource: "*", effect: "allow" },
-  { action: "grep", resource: "*", effect: "allow" },
-  { action: "glob", resource: "*", effect: "allow" },
-  { action: "list", resource: "*", effect: "allow" },
-  { action: "codesearch", resource: "*", effect: "allow" },
   { action: "read", resource: "*.env", effect: "deny" },
   { action: "read", resource: "*.env.*", effect: "deny" },
   { action: "read", resource: "*secret*", effect: "deny" },
@@ -63,6 +62,10 @@ export const READONLY_OPENCODE_V2_PERMISSIONS: readonly OpenCodeV2Rule[] = [
   { action: "read", resource: "*auth.json*", effect: "deny" },
   { action: "read", resource: "*.npmrc", effect: "deny" },
   { action: "read", resource: "*.netrc", effect: "deny" },
+  { action: "grep", resource: "*", effect: "deny" },
+  { action: "glob", resource: "*", effect: "deny" },
+  { action: "list", resource: "*", effect: "deny" },
+  { action: "codesearch", resource: "*", effect: "deny" },
   { action: "shell", resource: "*", effect: "deny" },
   { action: "edit", resource: "*", effect: "deny" },
   { action: "multiedit", resource: "*", effect: "deny" },
@@ -77,11 +80,17 @@ export const READONLY_OPENCODE_V2_PERMISSIONS: readonly OpenCodeV2Rule[] = [
 
 /**
  * Políticas V2 (`opencode.config.policy`) evaluadas en el hook `permission.evaluate` (con prioridad sobre permisos guardados en SQLite)
- * y en la inicialización de integraciones (`integration.use` para bloquear servidores MCP y skills locales).
+ * y en la inicialización de integraciones (`integration.use` para bloquear servidores MCP, skills y plugins globales: N-1).
+ * También bloquea a nivel de políticas cualquier uso de herramientas de búsqueda, edición, shell y lectura sensible (N-2).
  */
 export const READONLY_OPENCODE_V2_POLICIES: readonly OpenCodeV2Rule[] = [
   { action: "integration.use", resource: "mcp:*", effect: "deny" },
   { action: "integration.use", resource: "skill:*", effect: "deny" },
+  { action: "integration.use", resource: "plugin:*", effect: "deny" },
+  { action: "tool.use", resource: "grep:*", effect: "deny" },
+  { action: "tool.use", resource: "glob:*", effect: "deny" },
+  { action: "tool.use", resource: "list:*", effect: "deny" },
+  { action: "tool.use", resource: "codesearch:*", effect: "deny" },
   { action: "tool.use", resource: "shell:*", effect: "deny" },
   { action: "tool.use", resource: "edit:*", effect: "deny" },
   { action: "tool.use", resource: "multiedit:*", effect: "deny" },

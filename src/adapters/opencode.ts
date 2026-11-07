@@ -29,6 +29,12 @@ import {
 
 export { SAFE_OPENCODE_MODEL_ID } from "./opencode-jsonl.ts";
 
+/** Modelo gratuito por defecto en OpenCode Console para ejecuciones de solo lectura en Grossie. */
+export const OPENCODE_FREE_TARGET_MODEL = "opencode/glm-5.3-flash-free" as const;
+
+/** Modelo gratuito alternativo en OpenCode Console (sin fallback automático; requiere selección explícita). */
+export const OPENCODE_FREE_ALTERNATIVE_MODEL = "opencode/deepseek-v4.1-flash-free" as const;
+
 /** Flags de CLI utilizados por `OpenCodeAdapter.execute` en `opencode run`, verificables por contrato. */
 export const OPENCODE_RUN_STATIC_FLAGS = ["--standalone", "--format", "--agent", "--model"] as const;
 
@@ -57,6 +63,8 @@ export interface OpenCodeAdapterOptions {
   commandResolver?: () => Promise<ResolvedCommand>;
   /** Opt-in explícito para transmitir OPENCODE_API_KEY al proceso hijo. */
   allowOpenCodeCredentialEnv?: boolean;
+  /** Modelo por defecto de OpenCode (por defecto 'opencode/glm-5.3-flash-free'). */
+  defaultModel?: string | null;
 }
 
 interface ActiveRun {
@@ -130,6 +138,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
   private readonly killerSpawnFn: KillerSpawnFn;
   private readonly resolver: () => Promise<ResolvedCommand>;
   private readonly allowCredentialEnv: boolean;
+  private readonly defaultModel: string | null;
   private readonly activeRuns = new Map<string, ActiveRun>();
   private cachedHealth: { value: ProviderHealth; expiresAt: number } | null = null;
   private inFlightHealth: Promise<ProviderHealth> | null = null;
@@ -144,6 +153,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
     this.spawnFn = options.spawnFn ?? spawn;
     this.killerSpawnFn = options.killerSpawnFn ?? spawn;
     this.allowCredentialEnv = options.allowOpenCodeCredentialEnv === true;
+    this.defaultModel = options.defaultModel !== undefined ? options.defaultModel : OPENCODE_FREE_TARGET_MODEL;
     this.resolver = options.commandResolver
       ?? (options.spawnFn
         ? async () => ({ state: "executable", command: "opencode", prefixArgs: [], locatedAt: "opencode", reason: "spawnFn inyectada" })
@@ -357,9 +367,9 @@ export class OpenCodeAdapter implements ProviderAdapter {
   }
 
   async *execute(input: ExecutionInput, signal?: AbortSignal): AsyncIterable<ExecutionEvent> {
-    const requestedModel = input.requestedModel && SAFE_OPENCODE_MODEL_ID.test(input.requestedModel)
-      ? input.requestedModel
-      : null;
+    const selectedModel = input.requestedModel ?? this.defaultModel;
+    const isValidModel = typeof selectedModel === "string" && SAFE_OPENCODE_MODEL_ID.test(selectedModel);
+    const requestedModel = isValidModel ? selectedModel : null;
     const make = (kind: ExecutionEvent["kind"], message: string, extra: Partial<ExecutionEvent> = {}): ExecutionEvent =>
       redactDeep({
         id: randomUUID(),
@@ -386,7 +396,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
         error: createStructuredError({ code, category, message, retryable, providerId: "opencode", runId: input.runId })
       });
 
-    if (input.requestedModel && !requestedModel) {
+    if (!selectedModel || !isValidModel) {
       yield fail(
         "EINVALID_MODEL",
         "validation",
@@ -428,9 +438,9 @@ export class OpenCodeAdapter implements ProviderAdapter {
     const logFile = this.logDir ? join(this.logDir, `${input.taskId}.jsonl`) : null;
     if (this.logDir) await mkdir(this.logDir, { recursive: true });
 
-    // Nunca se incluye `--auto` ni `--dir` (OpenCode V2 usa `cwd` del proceso). Se fuerza `--agent build` bajo política V2 read-only.
-    const args: string[] = ["run", "--standalone", "--format", "json", "--agent", "build"];
-    if (requestedModel) args.push("--model", requestedModel);
+    // Nunca se incluye `--auto` ni `--dir` (OpenCode V2 usa `cwd` del proceso).
+    // Se fuerzan `--agent build` y `--model` explícito bajo política V2 read-only, evitando cualquier fallback silencioso.
+    const args: string[] = ["run", "--standalone", "--format", "json", "--agent", "build", "--model", requestedModel!];
     args.push(buildReadOnlyPrompt(input));
 
     const child = this.spawnResolved(resolved, args, ws.resolvedPath, "pipe", safeChildEnv);

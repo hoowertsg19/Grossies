@@ -49,7 +49,8 @@ function isPermissionError(err: unknown): boolean {
   return PERMISSION_CODES.has((err as NodeJS.ErrnoException)?.code ?? "");
 }
 
-function pathEntries(env: NodeJS.ProcessEnv): string[] {
+function pathEntries(env: NodeJS.ProcessEnv = process.env): string[] {
+  if (!env) return [];
   const key = Object.keys(env).find(k => k.toUpperCase() === "PATH");
   const raw = key ? env[key] ?? "" : "";
   return raw.split(delimiter).map(p => p.trim().replace(/^"|"$/g, "")).filter(p => p && isAbsolute(p));
@@ -138,7 +139,7 @@ export async function resolveCliCommand(
 }
 
 export async function resolveCodexCommand(
-  env: NodeJS.ProcessEnv,
+  env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   deps: ResolverDeps = defaultDeps
 ): Promise<ResolvedCommand> {
@@ -146,7 +147,7 @@ export async function resolveCodexCommand(
 }
 
 export async function resolveOpenCodeCommand(
-  env: NodeJS.ProcessEnv,
+  env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   deps: ResolverDeps = defaultDeps
 ): Promise<ResolvedCommand> {
