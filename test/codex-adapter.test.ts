@@ -554,11 +554,16 @@ test("10b. Compatibilidad con endpoints HTTP existentes y validación de workspa
     assert.equal(provRes.status, 200);
     const provJson = (await provRes.json()) as {
       codex: { installed: string; installedBool: boolean; cliState: string | null; authenticated: boolean | null; quota: null; quotaSource: string };
+      opencode: { installed: string; installedBool: boolean; cliState: string | null; authenticated: boolean | null; quota: null; quotaSource: string };
     };
     assert.equal(typeof provJson.codex.installed, "string");
     assert.equal(typeof provJson.codex.installedBool, "boolean");
     assert.equal(provJson.codex.quota, null);
     assert.equal(provJson.codex.quotaSource, "unavailable");
+    assert.equal(typeof provJson.opencode.installed, "string");
+    assert.equal(typeof provJson.opencode.installedBool, "boolean");
+    assert.equal(provJson.opencode.quota, null);
+    assert.equal(provJson.opencode.quotaSource, "unavailable");
     assert.doesNotMatch(stderrOutput, /DEP0190/, "El servidor no debe emitir [DEP0190] al consultar /api/providers");
 
     // POST /api/projects debe rechazar rutas de sistema o junctions a directorios sensibles

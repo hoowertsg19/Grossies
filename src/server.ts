@@ -2,14 +2,13 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Store } from "./store.ts";
 import { planMission, canStart } from "./planner.ts";
-import { cancelTask, executeCodex, isRunning } from "./runner.ts";
+import { cancelTask, executeTask, isRunning } from "./runner.ts";
 import { CodexAdapter } from "./adapters/codex.ts";
-import { resolveCliCommand } from "./adapters/command-resolver.ts";
-import { buildSafeCodexEnv, terminateProcessTree, validateProjectWorkspace } from "./adapters/process-utils.ts";
+import { OpenCodeAdapter } from "./adapters/opencode.ts";
+import { validateProjectWorkspace } from "./adapters/process-utils.ts";
 import { isSafeIdentifier } from "./handoff.ts";
 
 const here = fileURLToPath(new URL("..", import.meta.url));
@@ -19,6 +18,7 @@ const hostname = "127.0.0.1"; // No exponer el prototipo en la red
 const home = resolve(process.env.GROSSIE_HOME || join(root, ".grossie"));
 const store = new Store(home, root);
 const codexAdapter = new CodexAdapter({ logDir: join(home, "logs") });
+const openCodeAdapter = new OpenCodeAdapter({ logDir: join(home, "logs") });
 const launchInProgress = new Set<string>();
 await store.init();
 
@@ -49,25 +49,6 @@ function requireSafeParam(raw: string): string {
   return decoded;
 }
 
-async function probe(cmd: string): Promise<string> {
-  const resolved = await resolveCliCommand(cmd, process.env);
-  if (resolved.state === "missing") return "no_detectado";
-  if (resolved.state !== "executable" || !resolved.command) return "instalado";
-  return await new Promise(resolveProbe => {
-    const child = spawn(resolved.command as string, [...resolved.prefixArgs, "--version"], {
-      windowsHide: true,
-      shell: false,
-      env: buildSafeCodexEnv(process.env),
-      stdio: ["ignore", "pipe", "pipe"]
-    });
-    let data = "";
-    const timer = setTimeout(() => { void terminateProcessTree(child); }, 6000);
-    child.stdout.on("data", b => { data += b.toString().slice(0, 200); });
-    child.on("error", () => { clearTimeout(timer); resolveProbe("instalado"); });
-    child.on("close", code => { clearTimeout(timer); resolveProbe(code === 0 ? data.trim().slice(0, 100) || "instalado" : "instalado"); });
-  });
-}
-
 const server = createServer(async (req, res) => {
   const pathname = new URL(req.url || "/", `http://${hostname}:${port}`).pathname;
   try {
@@ -75,10 +56,11 @@ const server = createServer(async (req, res) => {
     if (origin && origin !== `http://${hostname}:${port}` && origin !== `http://localhost:${port}`) return send(res, 403, { error: "Origen no autorizado" });
     if (req.method === "GET" && pathname === "/api/state") return send(res, 200, store.snapshot());
     if (req.method === "GET" && pathname === "/api/providers") {
-      const [codexHealth, codexQuota, opencodeInstalled] = await Promise.all([
+      const [codexHealth, codexQuota, openCodeHealth, openCodeQuota] = await Promise.all([
         codexAdapter.health(),
         codexAdapter.quota(),
-        probe("opencode")
+        openCodeAdapter.health(),
+        openCodeAdapter.quota()
       ]);
       return send(res, 200, {
         codex: {
@@ -90,7 +72,15 @@ const server = createServer(async (req, res) => {
           quota: codexQuota.remaining,
           quotaSource: codexQuota.confidence === "unknown" ? "unavailable" : (codexQuota.source || "unknown")
         },
-        opencode: { installed: opencodeInstalled, quota: null, quotaSource: "unavailable" },
+        opencode: {
+          installed: openCodeHealth.installed ? (openCodeHealth.version || "instalado") : "no_detectado",
+          installedBool: openCodeHealth.installed,
+          cliState: openCodeHealth.cliState ?? null,
+          authenticated: openCodeHealth.authenticated,
+          message: openCodeHealth.message,
+          quota: openCodeQuota.remaining,
+          quotaSource: openCodeQuota.confidence === "unknown" ? "unavailable" : (openCodeQuota.source || "unknown")
+        },
         google: { installed: "no_integrado", quota: null, quotaSource: "unavailable" }
       });
     }
@@ -172,14 +162,23 @@ const server = createServer(async (req, res) => {
       const taskId = requireSafeParam(runPath[1]);
       const s = store.snapshot();
       const task = s.tasks.find(t => t.id === taskId);
-      if (!task || task.engine !== "codex" || !canStart(task, s.tasks) || isRunning(taskId) || launchInProgress.has(taskId)) throw new Error("La tarea no está disponible para ejecutar");
+      if (
+        !task ||
+        (task.engine !== "codex" && task.engine !== "opencode") ||
+        !canStart(task, s.tasks) ||
+        isRunning(taskId) ||
+        launchInProgress.has(taskId)
+      ) {
+        throw new Error("La tarea no está disponible para ejecutar");
+      }
       launchInProgress.add(taskId);
+      const providerLabel = task.engine === "opencode" ? "OpenCode" : "Codex";
       // La ejecución se inicia solo mediante este clic explícito del usuario.
-      void executeCodex(store, taskId, codexAdapter).catch(async e => {
+      void executeTask(store, taskId, { codex: codexAdapter, opencode: openCodeAdapter }).catch(async e => {
         await store.change(s => {
           const t = s.tasks.find(t => t.id === taskId);
           if (t && t.status === "running") { t.status = "failed"; t.error = String(e.message || e).slice(0, 700); t.finishedAt = new Date().toISOString(); }
-          store.event(s, "task.failed", `Error al iniciar Codex: ${String(e.message || e).slice(0, 130)}`, taskId);
+          store.event(s, "task.failed", `Error al iniciar ${providerLabel}: ${String(e.message || e).slice(0, 130)}`, taskId);
         });
       }).finally(() => { launchInProgress.delete(taskId); });
       return send(res, 202, { accepted: true, taskId });

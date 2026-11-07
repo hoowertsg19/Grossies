@@ -2,21 +2,57 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { realpath, stat } from "node:fs/promises";
 import { parse, resolve } from "node:path";
 
-/** Variables mínimas para resolver binarios, perfil de usuario, sesión de Codex y red corporativa. */
+/** Variables mínimas para resolver binarios, perfil de usuario, sesión de CLI y red corporativa. */
 const BASE_ENV_KEYS = new Set([
   "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PROGRAMDATA",
   "PROGRAMFILES", "PROGRAMFILES(X86)", "TEMP", "TMP", "TMPDIR", "USERPROFILE", "HOME",
   "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-  "CODEX_HOME", "NVM_HOME", "NVM_SYMLINK", "NVM_DIR", "TERM", "LANG", "LC_ALL", "NO_COLOR",
-  "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"
+  "XDG_STATE_HOME", "XDG_CACHE_HOME", "CODEX_HOME", "NVM_HOME", "NVM_SYMLINK", "NVM_DIR",
+  "TERM", "LANG", "LC_ALL", "NO_COLOR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
+  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"
 ]);
 
 /** Credenciales propias de Codex: solo se transmiten con opt-in explícito. */
 const CODEX_CREDENTIAL_KEYS = new Set(["CODEX_API_KEY", "OPENAI_API_KEY"]);
 
+/** Credenciales directas de OpenCode: solo se transmiten con opt-in explícito. */
+const OPENCODE_CREDENTIAL_KEYS = new Set(["OPENCODE_API_KEY"]);
+
+/**
+ * Configuración aislada de solo lectura para OpenCode inyectada por variable de entorno.
+ * Nunca modifica la configuración global del usuario en disco y bloquea activamente
+ * edición, escritura, shell (`bash`), parches, subagentes (`task`), directorios externos y compartición pública.
+ */
+export const READONLY_OPENCODE_CONFIG = JSON.stringify({
+  share: "disabled",
+  permission: {
+    edit: "deny",
+    write: "deny",
+    bash: "deny",
+    patch: "deny",
+    multiedit: "deny",
+    task: "deny",
+    external_directory: "deny",
+    webfetch: "deny"
+  },
+  tools: {
+    write: false,
+    edit: false,
+    bash: false,
+    patch: false,
+    multiedit: false,
+    task: false
+  }
+});
+
 export interface SafeEnvOptions {
   /** Permite pasar CODEX_API_KEY / OPENAI_API_KEY. Por defecto false: se usa la sesión de `codex login`. */
   allowCodexCredentialEnv?: boolean;
+}
+
+export interface SafeOpenCodeEnvOptions {
+  /** Permite pasar OPENCODE_API_KEY explícitamente. Por defecto false: se usa el almacén local de `opencode auth`. */
+  allowOpenCodeCredentialEnv?: boolean;
 }
 
 /**
@@ -35,7 +71,27 @@ export function buildSafeCodexEnv(sourceEnv: NodeJS.ProcessEnv = process.env, op
   return safe;
 }
 
-const BLOCKED_SEGMENTS = new Set([".ssh", ".gnupg", ".aws", ".azure", ".kube", ".codex", ".docker"]);
+/**
+ * Construye un entorno filtrado para OpenCode e inyecta la política de solo lectura en `OPENCODE_CONFIG_CONTENT`
+ * sin tocar la configuración global del usuario ni filtrar tokens de terceros.
+ */
+export function buildSafeOpenCodeEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  options: SafeOpenCodeEnvOptions = {}
+): NodeJS.ProcessEnv {
+  const safe: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (BASE_ENV_KEYS.has(upper) || (options.allowOpenCodeCredentialEnv === true && OPENCODE_CREDENTIAL_KEYS.has(upper))) {
+      safe[key] = value;
+    }
+  }
+  safe.OPENCODE_CONFIG_CONTENT = READONLY_OPENCODE_CONFIG;
+  return safe;
+}
+
+const BLOCKED_SEGMENTS = new Set([".ssh", ".gnupg", ".aws", ".azure", ".kube", ".codex", ".opencode", ".docker"]);
 const BLOCKED_WINDOWS_PREFIXES = [/^[A-Za-z]:\\Windows(\\|$)/i, /^[A-Za-z]:\\Program Files( \(x86\))?(\\|$)/i, /^[A-Za-z]:\\ProgramData(\\|$)/i];
 const BLOCKED_POSIX_PREFIXES = [/^\/(etc|proc|sys|dev|boot|root|bin|sbin|usr|lib|lib64|var)(\/|$)/];
 

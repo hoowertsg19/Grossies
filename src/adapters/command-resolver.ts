@@ -70,9 +70,10 @@ export async function locateInPath(
   return null;
 }
 
-const SHIM_ENTRY_PATTERN = /"%(?:~)?dp0%\\?([^"%]+?\.(?:js|mjs|cjs))"/i;
+const SHIM_JS_ENTRY_PATTERN = /"%(?:~)?dp0%\\?([^"%]+?\.(?:js|mjs|cjs))"/i;
+const SHIM_EXE_ENTRY_PATTERN = /"%(?:~)?dp0%\\?((?!node\.exe\b)[^"%]+?\.exe)"\s+%\*/i;
 
-/** Extrae el entrypoint JS de un shim npm (`cmd-shim`) y verifica que no salga de su carpeta. */
+/** Extrae el entrypoint JS o binario nativo (.exe) de un shim npm (`cmd-shim`) y verifica que no salga de su carpeta. */
 export async function resolveShimEntrypoint(
   shimPath: string,
   deps: ResolverDeps = defaultDeps
@@ -82,12 +83,15 @@ export async function resolveShimEntrypoint(
     content = await deps.readFile(shimPath, "utf8");
   } catch (err) {
     return isPermissionError(err)
-      ? { state: "blocked", command: null, prefixArgs: [], locatedAt: shimPath, reason: "El shim de Codex existe pero el entorno deniega su lectura (EACCES/EPERM)" }
-      : { state: "unsupported", command: null, prefixArgs: [], locatedAt: shimPath, reason: "No se pudo leer el shim de Codex" };
+      ? { state: "blocked", command: null, prefixArgs: [], locatedAt: shimPath, reason: "El shim de CLI existe pero el entorno deniega su lectura (EACCES/EPERM)" }
+      : { state: "unsupported", command: null, prefixArgs: [], locatedAt: shimPath, reason: "No se pudo leer el shim de CLI" };
   }
-  const match = content.match(SHIM_ENTRY_PATTERN);
+  const jsMatch = content.match(SHIM_JS_ENTRY_PATTERN);
+  const exeMatch = jsMatch ? null : content.match(SHIM_EXE_ENTRY_PATTERN);
+  const match = jsMatch ?? exeMatch;
+  const isNativeExe = Boolean(!jsMatch && exeMatch);
   if (!match) {
-    return { state: "unsupported", command: null, prefixArgs: [], locatedAt: shimPath, reason: "El shim no declara un entrypoint JS verificable; no se ejecutará mediante shell" };
+    return { state: "unsupported", command: null, prefixArgs: [], locatedAt: shimPath, reason: "El shim no declara un entrypoint verificable; no se ejecutará mediante shell" };
   }
   const shimDir = dirname(shimPath);
   const entry = resolve(shimDir, match[1].replace(/\\/g, "/"));
@@ -99,10 +103,13 @@ export async function resolveShimEntrypoint(
     if (rel.startsWith("..") || isAbsolute(rel)) {
       return { state: "unsupported", command: null, prefixArgs: [], locatedAt: shimPath, reason: "El entrypoint del shim apunta fuera de su directorio" };
     }
+    if (isNativeExe) {
+      return { state: "executable", command: realEntry, prefixArgs: [], locatedAt: shimPath, reason: "Binario nativo verificado desde shim; se ejecuta sin shell" };
+    }
     return { state: "executable", command: process.execPath, prefixArgs: [realEntry], locatedAt: shimPath, reason: "Entrypoint JS verificado; se ejecuta con Node sin shell" };
   } catch (err) {
     return isPermissionError(err)
-      ? { state: "blocked", command: null, prefixArgs: [], locatedAt: shimPath, reason: "El entrypoint de Codex existe pero el entorno deniega su acceso (EACCES/EPERM)" }
+      ? { state: "blocked", command: null, prefixArgs: [], locatedAt: shimPath, reason: "El entrypoint de CLI existe pero el entorno deniega su acceso (EACCES/EPERM)" }
       : { state: "unsupported", command: null, prefixArgs: [], locatedAt: shimPath, reason: "El entrypoint declarado por el shim no existe" };
   }
 }
@@ -136,4 +143,12 @@ export async function resolveCodexCommand(
   deps: ResolverDeps = defaultDeps
 ): Promise<ResolvedCommand> {
   return resolveCliCommand("codex", env, platform, deps);
+}
+
+export async function resolveOpenCodeCommand(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+  deps: ResolverDeps = defaultDeps
+): Promise<ResolvedCommand> {
+  return resolveCliCommand("opencode", env, platform, deps);
 }
