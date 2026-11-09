@@ -7,7 +7,8 @@
  *   1. Inicializa Grossie en el directorio persistente.
  *   2. Ejecuta la primera fase analítica con Codex (solo lectura).
  *   3. Persiste hallazgos, metadatos y checkpoint en disco.
- *   4. Termina completamente el proceso (process.exit(0)).
+ *   4. Sale con 0 SOLO si la tarea quedó completed y el checkpoint se releyó válido de disco;
+ *      en cualquier otro caso sale con código distinto de cero.
  *
  * - Reinicio real comprobado:
  *   El orquestador verifica que el Proceso A haya terminado su ciclo de vida
@@ -19,7 +20,11 @@
  *   3. Continúa la misión ejecutando la segunda fase con OpenCode.
  *   4. Ejecuta verificador independiente sobre el fixture.
  *   5. Registra resultado verificable, Git SHA y checkpoint final.
- *   6. Termina completamente el proceso (process.exit(0)).
+ *   6. Sale con 0 SOLO si tarea completed + pruebas OK + verificationPassed + checkpoint coherente
+ *      (misión, tarea, Git SHA); si no, código distinto de cero.
+ *
+ * - El orquestador no confía en el código de salida: relee Store y checkpoint desde disco,
+ *   aplica timeout por worker, termina el árbol de procesos y no lanza B si A falló.
  *
  * Modo predeterminado: DRY-RUN (diagnóstico de CLIs, fixture y políticas; 0 llamadas a modelos).
  *
@@ -27,7 +32,7 @@
  *   node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/prepare-handoff-e2e.ts --execute
  */
 
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -41,7 +46,18 @@ import { CodexAdapter } from "../src/adapters/codex.ts";
 import { resolveOpenCodeCommand, resolveCodexCommand } from "../src/adapters/command-resolver.ts";
 import { buildSafeOpenCodeEnv, verifyEffectiveOpenCodeEnv } from "../src/adapters/process-utils.ts";
 import { Store } from "../src/store.ts";
-import { executeTask } from "../src/runner.ts";
+import { redactSecrets } from "../src/adapters/redaction.ts";
+import {
+  DEFAULT_WORKER_TIMEOUT_MS,
+  cleanupResources,
+  launchNodeWorker,
+  orchestrate,
+  runPhaseA,
+  runPhaseB,
+  terminateActiveWorkers,
+  type PhaseOptions,
+  type PhaseResult
+} from "./e2e-handoff-core.ts";
 
 const SYNTHETIC_FIXTURE_README = `# Fixture Sintético GROS-16: Calculadora Monetaria
 
@@ -114,49 +130,6 @@ function runGit(args: string[], cwd: string): Promise<{ ok: boolean; stdout: str
   });
 }
 
-function runNodeTest(cwd: string): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number; durationMs: number }> {
-  return new Promise(res => {
-    const start = Date.now();
-    const child = spawn(
-      process.execPath,
-      ["--disable-warning=ExperimentalWarning", "--experimental-strip-types", "--test", "test/calculator.test.ts"],
-      { cwd, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }
-    );
-    let stdout = "";
-    let stderr = "";
-    child.stdout?.on("data", b => (stdout += b.toString()));
-    child.stderr?.on("data", b => (stderr += b.toString()));
-    child.on("close", code => {
-      const durationMs = Date.now() - start;
-      res({ ok: code === 0, stdout: stdout.trim(), stderr: stderr.trim(), exitCode: code ?? 1, durationMs });
-    });
-  });
-}
-
-function runSubprocess(args: string[]): Promise<{ code: number | null; pid: number; stdout: string; stderr: string }> {
-  return new Promise(resolve => {
-    const child = spawn(
-      process.execPath,
-      ["--disable-warning=ExperimentalWarning", "--experimental-strip-types", ...args],
-      { cwd: process.cwd(), shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }
-    );
-    const pid = child.pid!;
-    let stdout = "";
-    let stderr = "";
-    child.stdout?.on("data", b => {
-      const text = b.toString();
-      stdout += text;
-      process.stdout.write(text);
-    });
-    child.stderr?.on("data", b => {
-      const text = b.toString();
-      stderr += text;
-      process.stderr.write(text);
-    });
-    child.on("close", code => resolve({ code, pid, stdout, stderr }));
-  });
-}
-
 function getCliOption(name: string): string | null {
   const prefix = `--${name}=`;
   const match = process.argv.find(a => a.startsWith(prefix));
@@ -164,111 +137,62 @@ function getCliOption(name: string): string | null {
 }
 
 // ============================================================================
-// PROCESO A (Fase 1: Codex en proceso Node.js independiente)
+// WORKERS: el código de salida se deriva del RESULTADO real, nunca es incondicional
 // ============================================================================
-async function runPhaseAWorker(): Promise<void> {
+function phaseOptions(): PhaseOptions | null {
   const grossieHome = getCliOption("grossie-home");
   const missionId = getCliOption("mission-id");
   const taskId = getCliOption("task-id");
   const baseGitSha = getCliOption("base-sha");
-
-  if (!grossieHome || !missionId || !taskId || !baseGitSha) {
-    console.error(`[Proceso A PID ${process.pid}]: Faltan argumentos requeridos`);
-    process.exit(1);
-  }
-
-  console.log(`\n  >> [Proceso A PID ${process.pid}]: Iniciado en entorno de proceso aislado`);
-  console.log(`     [Proceso A PID ${process.pid}]: Abriendo Store en ${grossieHome}`);
-  const store = new Store(grossieHome, grossieHome);
-  await store.init();
-
-  console.log(`     [Proceso A PID ${process.pid}]: Ejecutando Tarea 1 (${taskId}) con Codex...`);
-  const codexAdapter = new CodexAdapter();
-  await executeTask(store, taskId, { codex: codexAdapter });
-
-  const snap = store.snapshot();
-  const t1 = snap.tasks.find(t => t.id === taskId);
-  console.log(`     [Proceso A PID ${process.pid}]: Tarea 1 completada con estado '${t1?.status}', salida ${t1?.output.length} caracteres.`);
-  console.log(`     [Proceso A PID ${process.pid}]: Modelo efectivo: ${t1?.effectiveModel ?? "no reportado por CLI"}`);
-  console.log(`     [Proceso A PID ${process.pid}]: Sesión: ${t1?.sessionId ?? "no disponible"}`);
-
-  // Persistir checkpoint intermedio en disco
-  const cp1 = await store.createCheckpointForMission(missionId, {
-    baseGitSha,
-    headGitSha: baseGitSha,
-    modifiedFiles: []
-  });
-  console.log(`     [Proceso A PID ${process.pid}]: Checkpoint 1 persistido en disco: ${cp1.id}`);
-  console.log(`     [Proceso A PID ${process.pid}]: Finalizando Proceso A con process.exit(0)...`);
-  process.exit(0);
+  if (!grossieHome || !missionId || !taskId || !baseGitSha) return null;
+  return { grossieHome, missionId, taskId, baseGitSha, fixtureDir: getCliOption("fixture-dir") ?? undefined };
 }
 
-// ============================================================================
-// PROCESO B (Fase 2: OpenCode en proceso Node.js independiente con PID nuevo)
-// ============================================================================
-async function runPhaseBWorker(): Promise<void> {
-  const grossieHome = getCliOption("grossie-home");
-  const fixtureDir = getCliOption("fixture-dir");
-  const missionId = getCliOption("mission-id");
-  const taskId = getCliOption("task-id");
-  const baseGitSha = getCliOption("base-sha");
-  const model = getCliOption("model") || OPENCODE_FREE_TARGET_MODEL;
-
-  if (!grossieHome || !fixtureDir || !missionId || !taskId || !baseGitSha) {
-    console.error(`[Proceso B PID ${process.pid}]: Faltan argumentos requeridos`);
-    process.exit(1);
+/** Termina el proceso con 0 solo si la fase se probó correcta; con 1 y causa descriptiva si no. */
+function exitWithResult(label: string, result: PhaseResult): never {
+  if (result.ok) {
+    console.log(`     [${label} PID ${process.pid}]: Fase completada y verificada. Código de salida 0.`);
+    process.exit(0);
   }
+  console.error(`     [${label} PID ${process.pid}]: FALLO — ${result.reason ?? "causa desconocida"}`);
+  process.exit(1);
+}
 
-  console.log(`\n  >> [Proceso B PID ${process.pid}]: Iniciado en nuevo proceso con memoria limpia`);
-  console.log(`     [Proceso B PID ${process.pid}]: Recuperando Store desde disco en ${grossieHome}...`);
-  const store = new Store(grossieHome, grossieHome);
-  await store.init();
+async function runPhaseAWorker(): Promise<void> {
+  const opts = phaseOptions();
+  if (!opts) {
+    console.error(`[Proceso A PID ${process.pid}]: Faltan argumentos requeridos`);
+    process.exit(2);
+  }
+  console.log(`\n  >> [Proceso A PID ${process.pid}]: Iniciado en entorno de proceso aislado`);
+  let result: PhaseResult;
+  try {
+    result = await runPhaseA(opts, { codex: new CodexAdapter() }, l => console.log(`     [Proceso A PID ${process.pid}]: ${l}`));
+  } catch (e) {
+    result = { ok: false, reason: redactSecrets(e instanceof Error ? e.message : String(e)) };
+  }
+  exitWithResult("Proceso A", result);
+}
 
-  const recoveredCp = await store.getLatestCheckpoint(missionId);
-  console.log(`     [Proceso B PID ${process.pid}]: Checkpoint recuperado desde disco: ${recoveredCp?.id ?? "FALLO"}`);
-  console.log(`     [Proceso B PID ${process.pid}]: Decisiones aprobadas recuperadas: ${recoveredCp?.approvedDecisions.length}`);
-  console.log(`     [Proceso B PID ${process.pid}]: Salidas IA previas (no confiables): ${recoveredCp?.taskSummaries.filter(s => s.hasOutput).length}`);
-
-  console.log(`     [Proceso B PID ${process.pid}]: Ejecutando Tarea 2 (${taskId}) con OpenCode (${model})...`);
-  const openCodeAdapter = new OpenCodeAdapter({ defaultModel: model });
-  await executeTask(store, taskId, { opencode: openCodeAdapter });
-
-  const snap2 = store.snapshot();
-  const t2 = snap2.tasks.find(t => t.id === taskId);
-  console.log(`     [Proceso B PID ${process.pid}]: Tarea 2 completada con estado '${t2?.status}', salida ${t2?.output.length} caracteres.`);
-  console.log(`     [Proceso B PID ${process.pid}]: Modelo efectivo: ${t2?.effectiveModel ?? "no reportado por CLI"}`);
-  console.log(`     [Proceso B PID ${process.pid}]: Sesión: ${t2?.sessionId ?? "no disponible"}`);
-
-  console.log(`     [Proceso B PID ${process.pid}]: Ejecutando verificador determinista offline en fixture...`);
-  const testExec = await runNodeTest(fixtureDir);
-  console.log(`     [Proceso B PID ${process.pid}]: Verificador: exitCode=${testExec.exitCode}, ok=${testExec.ok}, duration=${testExec.durationMs}ms`);
-
-  const verifRecord = await store.recordVerificationResult({
-    missionId,
-    taskId,
-    runId: randomUUID(),
-    gitSha: baseGitSha,
-    checks: [
-      {
-        kind: "unit-test",
-        command: "node --test test/calculator.test.ts",
-        exitCode: testExec.exitCode,
-        passed: testExec.ok,
-        durationMs: testExec.durationMs,
-        summary: `Suite de pruebas sintéticas deterministas: ${testExec.ok ? "PASSED" : "FAILED"}`
-      }
-    ]
-  });
-  console.log(`     [Proceso B PID ${process.pid}]: Verificación registrada: ${verifRecord.id} (passed: ${verifRecord.passed})`);
-
-  const finalCp = await store.createCheckpointForMission(missionId, {
-    baseGitSha,
-    headGitSha: baseGitSha,
-    modifiedFiles: []
-  });
-  console.log(`     [Proceso B PID ${process.pid}]: Checkpoint final persistido: ${finalCp.id} (verificationPassed: ${finalCp.verificationPassed})`);
-  console.log(`     [Proceso B PID ${process.pid}]: Finalizando Proceso B con process.exit(0)...`);
-  process.exit(0);
+async function runPhaseBWorker(): Promise<void> {
+  const opts = phaseOptions();
+  if (!opts || !opts.fixtureDir) {
+    console.error(`[Proceso B PID ${process.pid}]: Faltan argumentos requeridos`);
+    process.exit(2);
+  }
+  const model = getCliOption("model") || OPENCODE_FREE_TARGET_MODEL;
+  console.log(`\n  >> [Proceso B PID ${process.pid}]: Iniciado en nuevo proceso con memoria limpia (modelo ${model})`);
+  let result: PhaseResult;
+  try {
+    result = await runPhaseB(
+      opts,
+      { adapters: { opencode: new OpenCodeAdapter({ defaultModel: model }) } },
+      l => console.log(`     [Proceso B PID ${process.pid}]: ${l}`)
+    );
+  } catch (e) {
+    result = { ok: false, reason: redactSecrets(e instanceof Error ? e.message : String(e)) };
+  }
+  exitWithResult("Proceso B", result);
 }
 
 // ============================================================================
@@ -420,77 +344,59 @@ async function main(): Promise<void> {
     // --- EJECUCIÓN EN VIVO (--execute) CON REINICIO REAL ENTRE PROCESOS ---
     console.log("5. EJECUCIÓN EN VIVO (--execute activado con reinicio real entre procesos)");
 
-    // Fase 1: Proceso A (Node.js independiente) ejecuta Codex
-    console.log("\n5.1. Lanzando Proceso A (subproceso Node.js independiente para Codex)...");
-    const resA = await runSubprocess([
-      "scripts/prepare-handoff-e2e.ts",
-      "--phase-a",
+    const workerTimeoutMs = Number(getCliOption("worker-timeout-ms")) > 0
+      ? Number(getCliOption("worker-timeout-ms"))
+      : DEFAULT_WORKER_TIMEOUT_MS;
+    const common = [
       `--grossie-home=${grossieHome}`,
       `--fixture-dir=${fixtureDir}`,
       `--mission-id=${missionId}`,
-      `--task-id=${task1Id}`,
       `--base-sha=${baseGitSha}`
-    ]);
-    const pidA = resA.pid;
-    console.log(`     [Orquestador]: Proceso A (PID ${pidA}) finalizado con código de salida ${resA.code}.`);
-    if (resA.code !== 0) {
-      throw new Error(`Proceso A falló con código ${resA.code}`);
+    ];
+
+    // Cancelación del operador: no se dejan workers huérfanos.
+    const onSignal = (sig: string) => {
+      console.error(`[Orquestador]: ${sig} recibido; terminando workers...`);
+      void terminateActiveWorkers().finally(() => process.exit(130));
+    };
+    process.once("SIGINT", () => onSignal("SIGINT"));
+    process.once("SIGTERM", () => onSignal("SIGTERM"));
+
+    const outcome = await orchestrate({
+      grossieHome,
+      missionId,
+      task1Id,
+      task2Id,
+      baseGitSha,
+      isProcessAlive,
+      log: l => console.log(`     [Orquestador]: ${l}`),
+      launch: phase => launchNodeWorker(
+        phase === "a"
+          ? ["scripts/prepare-handoff-e2e.ts", "--phase-a", ...common, `--task-id=${task1Id}`]
+          : ["scripts/prepare-handoff-e2e.ts", "--phase-b", ...common, `--task-id=${task2Id}`, `--model=${openCodeModel}`],
+        workerTimeoutMs
+      )
+    });
+
+    console.log(`\n     PID A = ${outcome.pidA ?? "n/a"}, PID B = ${outcome.pidB ?? "no iniciado"}`);
+    if (!outcome.ok) {
+      console.error("================================================================================");
+      console.error(`GROS-16: E2E FALLIDO en etapa ${outcome.stage}: ${outcome.failure}`);
+      console.error(`         Proceso B iniciado: ${outcome.workerBStarted ? "sí" : "no"}`);
+      console.error("================================================================================");
+      process.exitCode = 1;
+      return;
     }
-
-    // Confirmación estricta de terminación del Proceso A
-    const aliveA = isProcessAlive(pidA);
-    console.log(`     [Orquestador]: Verificación de terminación de Proceso A (PID ${pidA}): ${!aliveA ? "CONFIRMADA (PROCESO MUERTO)" : "FALLO: PROCESO SIGUE VIVO"}`);
-
-    // Fase 2: Reinicio real — verificación de persistencia en disco
-    console.log("\n5.2. Reinicio confirmado: Proceso A terminó por completo.");
-    console.log("     El estado, tareas y checkpoint residen exclusivamente en disco.");
-
-    // Fase 3: Proceso B (nuevo Node.js independiente con PID distinto) ejecuta OpenCode
-    console.log("\n5.3. Lanzando Proceso B (nuevo subproceso Node.js independiente para OpenCode)...");
-    const resB = await runSubprocess([
-      "scripts/prepare-handoff-e2e.ts",
-      "--phase-b",
-      `--grossie-home=${grossieHome}`,
-      `--fixture-dir=${fixtureDir}`,
-      `--mission-id=${missionId}`,
-      `--task-id=${task2Id}`,
-      `--base-sha=${baseGitSha}`,
-      `--model=${openCodeModel}`
-    ]);
-    const pidB = resB.pid;
-    console.log(`     [Orquestador]: Proceso B (PID ${pidB}) finalizado con código de salida ${resB.code}.`);
-    if (resB.code !== 0) {
-      throw new Error(`Proceso B falló con código ${resB.code}`);
-    }
-
-    // Confirmación estricta de terminación y distinción de PID
-    const aliveB = isProcessAlive(pidB);
-    console.log(`     [Orquestador]: Verificación de terminación de Proceso B (PID ${pidB}): ${!aliveB ? "CONFIRMADA (PROCESO MUERTO)" : "FALLO: PROCESO SIGUE VIVO"}`);
-    console.log(`     [Orquestador]: Evidencia de PIDs distintos: PID A = ${pidA}, PID B = ${pidB} (${pidA !== pidB ? "VERIFICADO (PIDs DISTINTOS)" : "FALLO: MISMO PID"})`);
-
-    // Fase 4: Inspección final de persistencia desde disco en un nuevo Store
-    console.log("\n5.4. Inspección final del estado persistido...");
-    const inspectionStore = new Store(grossieHome, grossieHome);
-    await inspectionStore.init();
-
-    const finalCp = await inspectionStore.getLatestCheckpoint(missionId);
-    console.log(`     Checkpoint final:        ${finalCp?.id}`);
-    console.log(`     Git Base SHA:            ${finalCp?.baseGitSha}`);
-    console.log(`     Estado de verificación:  ${finalCp?.verificationPassed === true ? "VERIFICADO (PASSED)" : "FALLIDO"}`);
-    console.log(`     Pruebas verificadas:     ${finalCp?.testResults?.length ?? 0}`);
-    console.log(`     Decisiones autorizadas:  ${finalCp?.approvedDecisions.length ?? 0}\n`);
 
     console.log("================================================================================");
     console.log("GROS-16: CONTINUIDAD REAL CODEX -> CHECKPOINT -> OPENCODE COMPLETADA CON ÉXITO");
-    console.log("         REINICIO ENTRE PROCESOS INDEPENDIENTES VERIFICADO");
+    console.log("         REINICIO ENTRE PROCESOS INDEPENDIENTES VERIFICADO (evidencia releída de disco)");
     console.log("================================================================================");
   } finally {
-    if (!keepLogs) {
-      await rm(fixtureDir, { recursive: true, force: true });
-      await rm(grossieHome, { recursive: true, force: true });
-    } else {
-      console.log(`[--keep-logs]: Fixture preservado en ${fixtureDir}`);
-      console.log(`[--keep-logs]: Store preservado en ${grossieHome}`);
+    const problems = await cleanupResources([fixtureDir, grossieHome], keepLogs, l => console.log(l));
+    for (const p of problems) {
+      console.error(p);
+      process.exitCode = process.exitCode || 1;
     }
   }
 }
