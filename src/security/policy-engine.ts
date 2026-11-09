@@ -319,7 +319,20 @@ export class PolicyEngine {
       };
     }
 
-    // Regla 8: Acciones no reconocidas se deniegan por defecto (principio de fallo seguro)
+    // Regla 8: Asignación y gestión de espacios de trabajo aislados (Worktrees)
+    if (request.action === "git.worktree") {
+      // Crear un worktree es una operación de aislamiento de infraestructura autorizada,
+      // pero se especifica que NO concede automáticamente permiso de escritura.
+      return {
+        decision: "ALLOW",
+        policyName: "permit-git-worktree-isolation",
+        reason: "Asignación de worktree aislado autorizada para aislamiento de misión/tarea (no concede permiso de escritura autónoma)",
+        action: request.action,
+        providerId: provider
+      };
+    }
+
+    // Regla 9: Acciones no reconocidas se deniegan por defecto (principio de fallo seguro)
     return {
       decision: "DENY",
       policyName: "default-deny",

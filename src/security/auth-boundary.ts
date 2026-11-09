@@ -12,9 +12,16 @@
  */
 
 import type { IncomingMessage } from "node:http";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { isDisallowedHumanIdentity, isSafeIdentifier } from "../handoff.ts";
 import type { ApprovalRequest } from "../contracts/common.ts";
 import { redactSecrets } from "../adapters/redaction.ts";
+
+function safeCompareTokens(a: string, b: string): boolean {
+  const hashA = createHash("sha256").update(a, "utf8").digest();
+  const hashB = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(hashA, hashB);
+}
 
 export interface OperatorAuthResult {
   readonly authenticated: boolean;
@@ -78,8 +85,8 @@ export class AuthBoundary {
       };
     }
 
-    // Validación del token
-    if (presentedToken !== configuredToken) {
+    // Validación del token con comparación segura contra timing-attacks (m-1)
+    if (!safeCompareTokens(presentedToken, configuredToken)) {
       return {
         authenticated: false,
         identity: null,
