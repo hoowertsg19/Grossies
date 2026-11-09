@@ -134,6 +134,7 @@ export interface ExecutionEvent {
   kind: ExecutionEventKind;
   timestamp: string;
   message: string;
+  sessionId?: string | null;
   outputDelta?: string;
   finalOutput?: string;
   tokensUsed?: { input?: number; output?: number; total?: number } | null;

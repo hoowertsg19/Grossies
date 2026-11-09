@@ -57,6 +57,7 @@ export interface CheckpointTaskSummary {
   requestedModel?: string | null;
   effectiveModel?: string | null;
   modelVerified?: boolean;
+  sessionId?: string | null;
 }
 
 /** Resultado verificable de una suite de pruebas ejecutada. */

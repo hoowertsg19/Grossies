@@ -152,7 +152,7 @@ export class WorktreeManager {
   /**
    * Comprueba y gestiona el archivo de bloqueo `worktree.lock.json`.
    */
-  private async checkLock(worktreePath: string): Promise<{
+  private async checkLock(worktreePath: string, maxLockAgeMs = 3600_000): Promise<{
     locked: boolean;
     stale: boolean;
     lockInfo: WorktreeLockInfo | null;
@@ -163,6 +163,11 @@ export class WorktreeManager {
       const lockInfo = JSON.parse(raw) as WorktreeLockInfo;
       const alive = isProcessAlive(lockInfo.pid);
       if (!alive) {
+        return { locked: true, stale: true, lockInfo };
+      }
+      // m-1 (GROS-15): Protección ante reutilización de PID en sistemas de larga actividad mediante TTL
+      const acquiredAtMs = Date.parse(lockInfo.acquiredAt);
+      if (!Number.isNaN(acquiredAtMs) && Date.now() - acquiredAtMs > maxLockAgeMs) {
         return { locked: true, stale: true, lockInfo };
       }
       return { locked: true, stale: false, lockInfo };

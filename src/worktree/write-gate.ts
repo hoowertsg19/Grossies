@@ -22,7 +22,8 @@ import { DiffInspector } from "./diff-inspector.ts";
 import type {
   ProposedFileChange,
   WriteGateEvaluation,
-  WriteProposal
+  WriteProposal,
+  WriteProposalStatus
 } from "./types.ts";
 
 export interface WriteGateOptions {
@@ -251,6 +252,8 @@ export class WriteApprovalGate {
     }
 
     // 3. Todo verificado con éxito: autorizar cambios en el worktree
+    (proposal as { status: WriteProposalStatus }).status = "APPLIED";
+
     if (this.auditLogger) {
       void this.auditLogger.logEvent({
         missionId: proposal.missionId,

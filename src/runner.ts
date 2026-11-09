@@ -151,6 +151,7 @@ async function executeWithEngine(
   let finalStatus: Task["status"] = "failed";
   let finalError: string | null = null;
   let effectiveModel: string | null = null;
+  let sessionId: string | null = null;
 
   try {
     for await (const ev of adapter.execute(
@@ -171,6 +172,9 @@ async function executeWithEngine(
     )) {
       if (ev.effectiveModel && ev.modelVerified) {
         effectiveModel = ev.effectiveModel;
+      }
+      if (ev.sessionId) {
+        sessionId = ev.sessionId;
       }
       if (ev.finalOutput !== undefined) {
         finalOutput = ev.finalOutput;
@@ -213,6 +217,9 @@ async function executeWithEngine(
     current.output = finalOutput;
     current.status = finalStatus;
     current.error = finalStatus === "completed" ? null : finalError;
+    if (requestedModel) current.requestedModel = requestedModel;
+    if (effectiveModel) current.effectiveModel = effectiveModel;
+    if (sessionId) current.sessionId = sessionId;
     const modelNote = effectiveModel ? ` [modelo: ${effectiveModel}]` : "";
     const eventKind = finalStatus === "completed"
       ? "task.completed"
@@ -232,7 +239,7 @@ async function executeWithEngine(
     policyApplied: "TASK_LIFECYCLE",
     decision: finalStatus === "completed" ? "ALLOW" : "DENY",
     reason: `Tarea finalizada con estado ${finalStatus}${finalError ? `: ${finalError}` : ""}`,
-    details: { finalStatus, effectiveModel, finalError }
+    details: { finalStatus, effectiveModel, finalError, sessionId }
   });
 }
 

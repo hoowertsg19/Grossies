@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { redactSecrets } from "../adapters/redaction.ts";
 import type { Agent as LegacyAgent, GrossieState, Task as LegacyTask } from "../domain.ts";
 import type { Provenance, TaskStatus } from "./common.ts";
 import type {
@@ -35,8 +36,8 @@ export function toContractTask(legacy: LegacyTask): Task {
     instructions: legacy.instructions,
     agentId: legacy.agentId,
     providerId: legacy.engine,
-    requestedModel: null,
-    effectiveModel: null,
+    requestedModel: legacy.requestedModel ?? null,
+    effectiveModel: legacy.effectiveModel ?? null,
     modelVerified: false,
     dependsOn: [...legacy.dependsOn],
     permissions: ["read-only"],
@@ -66,6 +67,7 @@ export function summarizeCheckpointTask(
     requestedModel?: string | null;
     effectiveModel?: string | null;
     modelVerified?: boolean;
+    sessionId?: string | null;
   }
 ): CheckpointTaskSummary {
   const trimmed = t.output.trim();
@@ -76,7 +78,7 @@ export function summarizeCheckpointTask(
     agentId: t.agentId,
     status: t.status,
     hasOutput,
-    summary: hasOutput ? trimmed.slice(0, 2400) : "",
+    summary: hasOutput ? redactSecrets(trimmed).slice(0, 2400) : "",
     provenance: hasOutput
       ? {
           sourceType: "agent",
@@ -93,7 +95,8 @@ export function summarizeCheckpointTask(
     ...(t.dependsOn ? { dependsOn: [...t.dependsOn] } : {}),
     ...(t.requestedModel !== undefined ? { requestedModel: t.requestedModel } : {}),
     ...(t.effectiveModel !== undefined ? { effectiveModel: t.effectiveModel } : {}),
-    ...(t.modelVerified !== undefined ? { modelVerified: t.modelVerified } : {})
+    ...(t.modelVerified !== undefined ? { modelVerified: t.modelVerified } : {}),
+    ...(t.sessionId !== undefined ? { sessionId: t.sessionId } : {})
   };
 }
 

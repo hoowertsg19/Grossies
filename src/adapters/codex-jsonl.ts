@@ -15,6 +15,7 @@ export interface CodexParseContext {
 export interface CodexParsedLine {
   status: "event" | "ignored" | "malformed";
   event: ExecutionEvent | null;
+  sessionId?: string | null;
   finalOutput?: string;
   effectiveModel?: string | null;
   modelVerified?: boolean;
@@ -44,6 +45,21 @@ function extractVerifiedModel(raw: Record<string, unknown>): { effectiveModel: s
   return { effectiveModel: null, modelVerified: false };
 }
 
+function extractCodexSessionId(raw: Record<string, unknown>): string | null {
+  const candidate = typeof raw.thread_id === "string"
+    ? raw.thread_id.trim()
+    : typeof raw.threadId === "string"
+      ? raw.threadId.trim()
+      : typeof raw.session_id === "string"
+        ? raw.session_id.trim()
+        : typeof raw.sessionId === "string"
+          ? raw.sessionId.trim()
+          : typeof raw.conversation_id === "string"
+            ? raw.conversation_id.trim()
+            : "";
+  return candidate.length > 0 && candidate.length <= 128 ? candidate : null;
+}
+
 /**
  * Parsea una línea JSONL procedente de Codex CLI o de un stream de eventos Grossie.
  * Es tolerante a líneas vacías, texto plano de herramientas externas y JSON truncado.
@@ -64,6 +80,7 @@ export function parseCodexJsonlLine(line: string, ctx: CodexParseContext): Codex
 
   const now = typeof raw.timestamp === "string" ? raw.timestamp : new Date().toISOString();
   const { effectiveModel, modelVerified } = extractVerifiedModel(raw);
+  const sessionId = extractCodexSessionId(raw);
 
   // Caso 1: Evento ya estructurado con contrato ExecutionEvent (p. ej. fixtures o adaptador)
   if (typeof raw.kind === "string" && VALID_EVENT_KINDS.has(raw.kind as ExecutionEventKind)) {
@@ -81,6 +98,7 @@ export function parseCodexJsonlLine(line: string, ctx: CodexParseContext): Codex
       requestedModel: ctx.requestedModel,
       effectiveModel,
       modelVerified,
+      sessionId,
       kind: raw.kind as ExecutionEventKind,
       timestamp: now,
       message: redactSecrets(typeof raw.message === "string" ? raw.message : raw.kind),
@@ -88,7 +106,7 @@ export function parseCodexJsonlLine(line: string, ctx: CodexParseContext): Codex
       ...(finalOutput !== undefined ? { finalOutput } : {}),
       ...(tokens ? { tokensUsed: tokens } : {})
     };
-    return { status: "event", event, finalOutput, effectiveModel, modelVerified, tokensUsed: tokens };
+    return { status: "event", event, sessionId, finalOutput, effectiveModel, modelVerified, tokensUsed: tokens };
   }
 
   // Caso 2: Eventos nativos de `codex exec --json`
@@ -97,10 +115,11 @@ export function parseCodexJsonlLine(line: string, ctx: CodexParseContext): Codex
     const event: ExecutionEvent = {
       id: randomUUID(), runId: ctx.runId, taskId: ctx.taskId, missionId: ctx.missionId,
       providerId: "codex", requestedModel: ctx.requestedModel, effectiveModel, modelVerified,
+      sessionId,
       kind: type === "turn.started" ? "run.progress" : "run.started",
       timestamp: now, message: `Codex ${type}`
     };
-    return { status: "event", event, effectiveModel, modelVerified };
+    return { status: "event", event, sessionId, effectiveModel, modelVerified };
   }
 
   if (type === "item.delta" || type === "agent_message.delta") {
