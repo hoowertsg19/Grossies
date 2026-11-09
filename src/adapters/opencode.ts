@@ -370,6 +370,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
     const selectedModel = input.requestedModel ?? this.defaultModel;
     const isValidModel = typeof selectedModel === "string" && SAFE_OPENCODE_MODEL_ID.test(selectedModel);
     const requestedModel = isValidModel ? selectedModel : null;
+    let sessionId: string | null = null;
     const make = (kind: ExecutionEvent["kind"], message: string, extra: Partial<ExecutionEvent> = {}): ExecutionEvent =>
       redactDeep({
         id: randomUUID(),
@@ -380,6 +381,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
         requestedModel,
         effectiveModel: null,
         modelVerified: false,
+        sessionId: extra.sessionId ?? sessionId ?? null,
         kind,
         timestamp: new Date().toISOString(),
         message,
@@ -488,6 +490,9 @@ export class OpenCodeAdapter implements ProviderAdapter {
         requestedModel,
         workspace: ws.resolvedPath
       });
+      if (parsed.sessionId) {
+        sessionId = parsed.sessionId;
+      }
       if (parsed.effectiveModel && parsed.modelVerified && SAFE_OPENCODE_MODEL_ID.test(parsed.effectiveModel)) {
         effectiveModel = parsed.effectiveModel;
         modelVerified = true;
@@ -509,9 +514,11 @@ export class OpenCodeAdapter implements ProviderAdapter {
             this.invalidateHealthCache();
           }
           streamFailedEvent = parsed.event;
-          push(parsed.event);
-        } else if (parsed.event.kind !== "run.started" && parsed.event.kind !== "run.completed") {
-          push(parsed.event);
+          push({ ...parsed.event, sessionId: parsed.event.sessionId ?? sessionId });
+        } else if (parsed.event.kind === "run.started") {
+          push({ ...parsed.event, kind: "run.progress", sessionId: parsed.event.sessionId ?? sessionId });
+        } else if (parsed.event.kind !== "run.completed") {
+          push({ ...parsed.event, sessionId: parsed.event.sessionId ?? sessionId });
         }
       }
     };
@@ -528,6 +535,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
       if (policyViolation) {
         push(make("run.failed", policyViolation.reason, {
           ...modelInfo,
+          sessionId,
           error: createStructuredError({
             code: policyViolation.code,
             category: "permission",
@@ -543,6 +551,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
       } else if (code === 0 && !spawnError) {
         push(make("run.completed", "Análisis OpenCode completado", {
           ...modelInfo,
+          sessionId,
           finalOutput: finalOutput.slice(0, OUTPUT_CAP),
           tokensUsed
         }));
@@ -550,6 +559,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
         const msg = state.cancelledReason || "Ejecución cancelada";
         push(make("run.cancelled", msg, {
           ...modelInfo,
+          sessionId,
           error: createStructuredError({
             code: "ECANCELLED",
             category: "cancelled",
@@ -563,6 +573,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
         const msg = `Tiempo límite excedido (${timeoutMs} ms)`;
         push(make("run.failed", msg, {
           ...modelInfo,
+          sessionId,
           error: createStructuredError({
             code: "ETIMEDOUT",
             category: "timeout",
@@ -581,6 +592,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
         const errCode = classified.code === "EOPENCODE_EVENT" ? "EOPENCODE_EXIT" : classified.code;
         push(make("run.failed", raw, {
           ...modelInfo,
+          sessionId,
           error: createStructuredError({
             code: errCode,
             category: classified.category,

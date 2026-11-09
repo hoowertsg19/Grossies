@@ -84,7 +84,7 @@ async function executeWithEngine(
       task = structuredClone(found);
       projectId = project.id;
       workspace = project.workspace;
-      requestedModel = agent?.preferredModel ?? null;
+      requestedModel = found.requestedModel ?? agent?.preferredModel ?? null;
 
       // GROS-20: Evaluación preventiva mediante motor de políticas de seguridad
       const taskPermissions = found.permissions ?? ["read-only"];
@@ -170,6 +170,9 @@ async function executeWithEngine(
       },
       controller.signal
     )) {
+      if (ev.requestedModel && !requestedModel) {
+        requestedModel = ev.requestedModel;
+      }
       if (ev.effectiveModel && ev.modelVerified) {
         effectiveModel = ev.effectiveModel;
       }
@@ -217,16 +220,17 @@ async function executeWithEngine(
     current.output = finalOutput;
     current.status = finalStatus;
     current.error = finalStatus === "completed" ? null : finalError;
-    if (requestedModel) current.requestedModel = requestedModel;
-    if (effectiveModel) current.effectiveModel = effectiveModel;
-    if (sessionId) current.sessionId = sessionId;
+    current.requestedModel = requestedModel ?? current.requestedModel ?? null;
+    current.effectiveModel = effectiveModel ?? current.effectiveModel ?? null;
+    current.sessionId = sessionId ?? current.sessionId ?? null;
     const modelNote = effectiveModel ? ` [modelo: ${effectiveModel}]` : "";
+    const sessionNote = sessionId ? ` [sesión: ${sessionId}]` : "";
     const eventKind = finalStatus === "completed"
       ? "task.completed"
       : finalStatus === "interrupted"
         ? "task.cancelled"
         : "task.failed";
-    store.event(s, eventKind, `${current.title}: ${current.status}${modelNote}`, current.id);
+    store.event(s, eventKind, `${current.title}: ${current.status}${modelNote}${sessionNote}`, current.id);
   });
 
   void store.securityAudit.logEvent({

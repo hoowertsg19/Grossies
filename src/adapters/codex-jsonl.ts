@@ -34,11 +34,28 @@ const VALID_EVENT_KINDS = new Set<ExecutionEventKind>([
 ]);
 
 function extractVerifiedModel(raw: Record<string, unknown>): { effectiveModel: string | null; modelVerified: boolean } {
+  const item = raw.item && typeof raw.item === "object" ? (raw.item as Record<string, unknown>) : null;
+  const params = raw.params && typeof raw.params === "object" ? (raw.params as Record<string, unknown>) : null;
+  const response = raw.response && typeof raw.response === "object" ? (raw.response as Record<string, unknown>) : null;
+  const info = raw.info && typeof raw.info === "object" ? (raw.info as Record<string, unknown>) : null;
+
   const candidate = typeof raw.effectiveModel === "string"
     ? raw.effectiveModel.trim()
     : typeof raw.model === "string"
       ? raw.model.trim()
-      : "";
+      : typeof raw.model_name === "string"
+        ? raw.model_name.trim()
+        : typeof raw.modelName === "string"
+          ? raw.modelName.trim()
+          : item && typeof item.model === "string"
+            ? item.model.trim()
+            : params && typeof params.model === "string"
+              ? params.model.trim()
+              : response && typeof response.model === "string"
+                ? response.model.trim()
+                : info && typeof info.model === "string"
+                  ? info.model.trim()
+                  : "";
   if (candidate.length > 0 && candidate !== "unknown" && candidate !== "default") {
     return { effectiveModel: candidate, modelVerified: raw.modelVerified !== false };
   }
@@ -46,6 +63,11 @@ function extractVerifiedModel(raw: Record<string, unknown>): { effectiveModel: s
 }
 
 function extractCodexSessionId(raw: Record<string, unknown>): string | null {
+  const thread = raw.thread && typeof raw.thread === "object" ? (raw.thread as Record<string, unknown>) : null;
+  const data = raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>) : null;
+  const conversation = raw.conversation && typeof raw.conversation === "object" ? (raw.conversation as Record<string, unknown>) : null;
+  const item = raw.item && typeof raw.item === "object" ? (raw.item as Record<string, unknown>) : null;
+
   const candidate = typeof raw.thread_id === "string"
     ? raw.thread_id.trim()
     : typeof raw.threadId === "string"
@@ -56,7 +78,19 @@ function extractCodexSessionId(raw: Record<string, unknown>): string | null {
           ? raw.sessionId.trim()
           : typeof raw.conversation_id === "string"
             ? raw.conversation_id.trim()
-            : "";
+            : typeof raw.conversationId === "string"
+              ? raw.conversationId.trim()
+              : thread && typeof thread.id === "string"
+                ? thread.id.trim()
+                : data && typeof data.thread_id === "string"
+                  ? data.thread_id.trim()
+                  : data && typeof data.session_id === "string"
+                    ? data.session_id.trim()
+                    : conversation && typeof conversation.id === "string"
+                      ? conversation.id.trim()
+                      : item && typeof item.thread_id === "string"
+                        ? item.thread_id.trim()
+                        : "";
   return candidate.length > 0 && candidate.length <= 128 ? candidate : null;
 }
 
@@ -127,9 +161,10 @@ export function parseCodexJsonlLine(line: string, ctx: CodexParseContext): Codex
     const event: ExecutionEvent = {
       id: randomUUID(), runId: ctx.runId, taskId: ctx.taskId, missionId: ctx.missionId,
       providerId: "codex", requestedModel: ctx.requestedModel, effectiveModel, modelVerified,
+      sessionId,
       kind: "run.output.delta", timestamp: now, message: "Fragmento de salida", outputDelta: delta
     };
-    return { status: "event", event, effectiveModel, modelVerified };
+    return { status: "event", event, sessionId, effectiveModel, modelVerified };
   }
 
   if (type === "item.completed" && raw.item && typeof raw.item === "object") {
@@ -139,17 +174,19 @@ export function parseCodexJsonlLine(line: string, ctx: CodexParseContext): Codex
       const event: ExecutionEvent = {
         id: randomUUID(), runId: ctx.runId, taskId: ctx.taskId, missionId: ctx.missionId,
         providerId: "codex", requestedModel: ctx.requestedModel, effectiveModel, modelVerified,
+        sessionId,
         kind: "run.progress", timestamp: now, message: "Mensaje de agente recibido", finalOutput: cleanText
       };
-      return { status: "event", event, finalOutput: cleanText, effectiveModel, modelVerified };
+      return { status: "event", event, sessionId, finalOutput: cleanText, effectiveModel, modelVerified };
     }
     if (item.type === "command_execution" || item.type === "tool_call") {
       const event: ExecutionEvent = {
         id: randomUUID(), runId: ctx.runId, taskId: ctx.taskId, missionId: ctx.missionId,
         providerId: "codex", requestedModel: ctx.requestedModel, effectiveModel, modelVerified,
+        sessionId,
         kind: "run.tool.called", timestamp: now, message: redactSecrets(`Herramienta invocada: ${String(item.command || item.name || item.type)}`)
       };
-      return { status: "event", event, effectiveModel, modelVerified };
+      return { status: "event", event, sessionId, effectiveModel, modelVerified };
     }
   }
 
@@ -163,10 +200,11 @@ export function parseCodexJsonlLine(line: string, ctx: CodexParseContext): Codex
     const event: ExecutionEvent = {
       id: randomUUID(), runId: ctx.runId, taskId: ctx.taskId, missionId: ctx.missionId,
       providerId: "codex", requestedModel: ctx.requestedModel, effectiveModel, modelVerified,
+      sessionId,
       kind: "run.progress", timestamp: now, message: "Turno de Codex completado",
       ...(tokensUsed ? { tokensUsed } : {})
     };
-    return { status: "event", event, effectiveModel, modelVerified, tokensUsed };
+    return { status: "event", event, sessionId, effectiveModel, modelVerified, tokensUsed };
   }
 
   if (type === "error" || type === "turn.failed") {
@@ -175,10 +213,16 @@ export function parseCodexJsonlLine(line: string, ctx: CodexParseContext): Codex
     const event: ExecutionEvent = {
       id: randomUUID(), runId: ctx.runId, taskId: ctx.taskId, missionId: ctx.missionId,
       providerId: "codex", requestedModel: ctx.requestedModel, effectiveModel, modelVerified,
+      sessionId,
       kind: "run.failed", timestamp: now, message: errMsg, error: structured
     };
-    return { status: "event", event, effectiveModel, modelVerified };
+    return { status: "event", event, sessionId, effectiveModel, modelVerified };
   }
 
-  return { status: "ignored", event: null };
+  return {
+    status: "ignored",
+    event: null,
+    ...(sessionId ? { sessionId } : {}),
+    ...(effectiveModel ? { effectiveModel, modelVerified } : {})
+  };
 }

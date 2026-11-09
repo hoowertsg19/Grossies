@@ -591,3 +591,112 @@ test("10b. Compatibilidad con endpoints HTTP existentes y validación de workspa
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("11. Captura de thread_id y modelo efectivo desde JSONL sintético de Codex y propagación a Task y Checkpoint", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "grossie-codex-session-meta-"));
+  try {
+    const fakeSpawn = (() => {
+      const child = createFakeChild(8889);
+      setImmediate(() => {
+        child.stdout.write('{"type":"thread.started","thread_id":"thread_codex_synth_12345","model":"gpt-5-codex"}\n');
+        child.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"Análisis estático de requisitos completado."}}\n');
+        child.stdout.write('{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":80,"total_tokens":200}}\n');
+        child.exitCode = 0;
+        child.emit("close", 0, null);
+      });
+      return child as unknown as ChildProcess;
+    }) as unknown as typeof spawn;
+
+    const adapter = new CodexAdapter({ logDir: join(dir, "logs"), spawnFn: fakeSpawn });
+    const store = new Store(dir, dir);
+    await store.init();
+
+    const missionId = "mis-codex-meta-1";
+    const taskId = "task-codex-meta-1";
+    await store.change(s => {
+      s.projects.push({ id: "p-meta", name: "Meta Test", workspace: dir, memory: "Regla memoria", createdAt: new Date().toISOString() });
+      s.missions.push({ id: missionId, projectId: "p-meta", objective: "Auditar metadatos Codex", createdAt: new Date().toISOString() });
+      s.tasks.push({
+        id: taskId,
+        missionId,
+        title: "Tarea con sesión Codex",
+        instructions: "Auditar código",
+        agentId: "codex",
+        engine: "codex",
+        dependsOn: [],
+        status: "pending",
+        output: "",
+        error: null,
+        createdAt: new Date().toISOString(),
+        finishedAt: null,
+        permissions: ["read-only"]
+      });
+    });
+
+    await executeCodex(store, taskId, adapter);
+
+    const snap = store.snapshot();
+    const task = snap.tasks.find(t => t.id === taskId)!;
+    assert.equal(task.status, "completed");
+    assert.equal(task.sessionId, "thread_codex_synth_12345", "El sessionId extraído de thread_id debe propagarse a Task");
+    assert.equal(task.effectiveModel, "gpt-5-codex", "El effectiveModel extraído debe propagarse a Task");
+    assert.match(task.output, /Análisis estático de requisitos completado/);
+
+    // Verificar en checkpoint generado por Store
+    const cp = await store.createCheckpointForMission(missionId, {
+      baseGitSha: "sha-base-test-1234",
+      headGitSha: "sha-base-test-1234",
+      modifiedFiles: []
+    });
+    const summary = cp.taskSummaries.find(t => t.taskId === taskId)!;
+    assert.equal(summary.sessionId, "thread_codex_synth_12345");
+    assert.equal(summary.effectiveModel, "gpt-5-codex");
+    assert.equal(summary.provenance?.effectiveModel, "gpt-5-codex");
+
+    // Verificar persistencia en disco de state.json
+    const reloaded = new Store(dir, dir);
+    await reloaded.init();
+    const reloadedTask = reloaded.snapshot().tasks.find(t => t.id === taskId)!;
+    assert.equal(reloadedTask.sessionId, "thread_codex_synth_12345");
+    assert.equal(reloadedTask.effectiveModel, "gpt-5-codex");
+
+    // Caso negativo: sin thread_id ni model en stream, ambos se mantienen null sin fabricar valores
+    const fakeSpawnEmpty = (() => {
+      const child = createFakeChild(8890);
+      setImmediate(() => {
+        child.stdout.write('{"type":"thread.started"}\n');
+        child.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"Sin modelo ni sesión."}}\n');
+        child.exitCode = 0;
+        child.emit("close", 0, null);
+      });
+      return child as unknown as ChildProcess;
+    }) as unknown as typeof spawn;
+
+    const adapterEmpty = new CodexAdapter({ spawnFn: fakeSpawnEmpty });
+    const emptyTaskId = "task-codex-empty-1";
+    await store.change(s => {
+      s.tasks.push({
+        id: emptyTaskId,
+        missionId,
+        title: "Tarea sin metadatos",
+        instructions: "Auditar",
+        agentId: "codex",
+        engine: "codex",
+        dependsOn: [],
+        status: "pending",
+        output: "",
+        error: null,
+        createdAt: new Date().toISOString(),
+        finishedAt: null,
+        permissions: ["read-only"]
+      });
+    });
+
+    await executeCodex(store, emptyTaskId, adapterEmpty);
+    const snapEmpty = store.snapshot().tasks.find(t => t.id === emptyTaskId)!;
+    assert.equal(snapEmpty.sessionId, null, "Sin thread_id en stream, sessionId debe ser null");
+    assert.equal(snapEmpty.effectiveModel, null, "Sin model en stream, effectiveModel debe ser null");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

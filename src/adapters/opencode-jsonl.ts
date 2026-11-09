@@ -208,13 +208,38 @@ function inspectToolArgumentsViolation(
 
 function extractSessionId(raw: Record<string, unknown>): string | null {
   const part = raw.part && typeof raw.part === "object" ? (raw.part as Record<string, unknown>) : null;
+  const info = raw.info && typeof raw.info === "object" ? (raw.info as Record<string, unknown>) : null;
+  const sessionObj = raw.session && typeof raw.session === "object" ? (raw.session as Record<string, unknown>) : null;
+
   const candidate = typeof raw.sessionID === "string"
     ? raw.sessionID.trim()
     : typeof raw.sessionId === "string"
       ? raw.sessionId.trim()
-      : part && typeof part.sessionID === "string"
-        ? part.sessionID.trim()
-        : "";
+      : typeof raw.session_id === "string"
+        ? raw.session_id.trim()
+        : typeof raw.thread_id === "string"
+          ? raw.thread_id.trim()
+          : typeof raw.threadId === "string"
+            ? raw.threadId.trim()
+            : typeof raw.session === "string"
+              ? raw.session.trim()
+              : sessionObj && typeof sessionObj.id === "string"
+                ? sessionObj.id.trim()
+                : sessionObj && typeof sessionObj.sessionID === "string"
+                  ? sessionObj.sessionID.trim()
+                  : part && typeof part.sessionID === "string"
+                    ? part.sessionID.trim()
+                    : part && typeof part.sessionId === "string"
+                      ? part.sessionId.trim()
+                      : part && typeof part.session_id === "string"
+                        ? part.session_id.trim()
+                        : info && typeof info.sessionID === "string"
+                          ? info.sessionID.trim()
+                          : info && typeof info.sessionId === "string"
+                            ? info.sessionId.trim()
+                            : ((raw.type === "session" || raw.type === "session.started" || raw.type === "session.created") && typeof raw.id === "string")
+                              ? raw.id.trim()
+                              : "";
   return candidate.length > 0 && candidate.length <= 128 ? candidate : null;
 }
 
@@ -224,18 +249,37 @@ function extractVerifiedOpenCodeModel(raw: Record<string, unknown>): { effective
 
   const providerPart = typeof raw.providerID === "string"
     ? raw.providerID.trim()
-    : part && typeof part.providerID === "string"
-      ? part.providerID.trim()
-      : info && typeof info.providerID === "string"
-        ? info.providerID.trim()
-        : "";
+    : typeof raw.providerId === "string"
+      ? raw.providerId.trim()
+      : part && typeof part.providerID === "string"
+        ? part.providerID.trim()
+        : part && typeof part.providerId === "string"
+          ? part.providerId.trim()
+          : info && typeof info.providerID === "string"
+            ? info.providerID.trim()
+            : info && typeof info.providerId === "string"
+              ? info.providerId.trim()
+              : "";
+
   const modelIdPart = typeof raw.modelID === "string"
     ? raw.modelID.trim()
-    : part && typeof part.modelID === "string"
-      ? part.modelID.trim()
-      : info && typeof info.modelID === "string"
-        ? info.modelID.trim()
-        : "";
+    : typeof raw.modelId === "string"
+      ? raw.modelId.trim()
+      : typeof raw.model_id === "string"
+        ? raw.model_id.trim()
+        : part && typeof part.modelID === "string"
+          ? part.modelID.trim()
+          : part && typeof part.modelId === "string"
+            ? part.modelId.trim()
+            : part && typeof part.model_id === "string"
+              ? part.model_id.trim()
+              : info && typeof info.modelID === "string"
+                ? info.modelID.trim()
+                : info && typeof info.modelId === "string"
+                  ? info.modelId.trim()
+                  : info && typeof info.model_id === "string"
+                    ? info.model_id.trim()
+                    : "";
 
   const combined = providerPart && modelIdPart && !modelIdPart.includes("/")
     ? `${providerPart}/${modelIdPart}`
@@ -249,7 +293,9 @@ function extractVerifiedOpenCodeModel(raw: Record<string, unknown>): { effective
         ? combined
         : part && typeof part.model === "string"
           ? part.model.trim()
-          : "";
+          : info && typeof info.model === "string"
+            ? info.model.trim()
+            : "";
 
   if (
     candidate.length > 0 &&
@@ -406,6 +452,7 @@ export function parseOpenCodeJsonlLine(line: string, ctx: OpenCodeParseContext):
       requestedModel: ctx.requestedModel,
       effectiveModel,
       modelVerified,
+      sessionId,
       kind: raw.kind as ExecutionEventKind,
       timestamp: now,
       message: redactSecrets(typeof raw.message === "string" ? raw.message : raw.kind),
@@ -416,8 +463,9 @@ export function parseOpenCodeJsonlLine(line: string, ctx: OpenCodeParseContext):
     return { status: "event", event, sessionId, finalOutput, effectiveModel, modelVerified, tokensUsed: tokens };
   }
 
-  // Caso 2: Inicio de sesión o paso en OpenCode (`step_start`, `session.started`, `session.created`)
+  // Caso 2: Inicio de sesión o paso en OpenCode (`step_start`, `session`, `session.started`, `session.created`)
   if (
+    type === "session" ||
     type === "step_start" ||
     type === "session.started" ||
     type === "session.created" ||
@@ -436,6 +484,7 @@ export function parseOpenCodeJsonlLine(line: string, ctx: OpenCodeParseContext):
       requestedModel: ctx.requestedModel,
       effectiveModel,
       modelVerified,
+      sessionId,
       kind: isProgress ? "run.progress" : "run.started",
       timestamp: now,
       message: redactSecrets(`OpenCode ${type || partType}${sessionNote}`)
@@ -470,6 +519,7 @@ export function parseOpenCodeJsonlLine(line: string, ctx: OpenCodeParseContext):
       requestedModel: ctx.requestedModel,
       effectiveModel,
       modelVerified,
+      sessionId,
       kind: "run.output.delta",
       timestamp: now,
       message: "Fragmento de salida OpenCode",
@@ -520,6 +570,7 @@ export function parseOpenCodeJsonlLine(line: string, ctx: OpenCodeParseContext):
       requestedModel: ctx.requestedModel,
       effectiveModel,
       modelVerified,
+      sessionId,
       kind: "run.tool.called",
       timestamp: now,
       message: redactSecrets(`Herramienta invocada: ${toolName || "read"}`)
@@ -585,6 +636,7 @@ export function parseOpenCodeJsonlLine(line: string, ctx: OpenCodeParseContext):
         requestedModel: ctx.requestedModel,
         effectiveModel,
         modelVerified,
+        sessionId,
         kind: "run.tool.called",
         timestamp: now,
         message: redactSecrets(`Herramienta invocada: ${toolName}`)
@@ -602,6 +654,7 @@ export function parseOpenCodeJsonlLine(line: string, ctx: OpenCodeParseContext):
         requestedModel: ctx.requestedModel,
         effectiveModel,
         modelVerified,
+        sessionId,
         kind: "run.progress",
         timestamp: now,
         message: "Mensaje de agente OpenCode recibido",
@@ -629,6 +682,7 @@ export function parseOpenCodeJsonlLine(line: string, ctx: OpenCodeParseContext):
       requestedModel: ctx.requestedModel,
       effectiveModel,
       modelVerified,
+      sessionId,
       kind: "run.progress",
       timestamp: now,
       message: "Paso de OpenCode completado",
@@ -667,6 +721,7 @@ export function parseOpenCodeJsonlLine(line: string, ctx: OpenCodeParseContext):
       requestedModel: ctx.requestedModel,
       effectiveModel,
       modelVerified,
+      sessionId,
       kind: "run.failed",
       timestamp: now,
       message: errMsg,
@@ -675,5 +730,10 @@ export function parseOpenCodeJsonlLine(line: string, ctx: OpenCodeParseContext):
     return { status: "event", event, sessionId, effectiveModel, modelVerified };
   }
 
-  return { status: "ignored", event: null };
+  return {
+    status: "ignored",
+    event: null,
+    ...(sessionId ? { sessionId } : {}),
+    ...(effectiveModel ? { effectiveModel, modelVerified } : {})
+  };
 }

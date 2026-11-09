@@ -166,9 +166,10 @@ export class CodexAdapter implements ProviderAdapter {
 
   async *execute(input: ExecutionInput, signal?: AbortSignal): AsyncIterable<ExecutionEvent> {
     const requestedModel = input.requestedModel && SAFE_MODEL_ID.test(input.requestedModel) ? input.requestedModel : null;
+    let sessionId: string | null = null;
     const make = (kind: ExecutionEvent["kind"], message: string, extra: Partial<ExecutionEvent> = {}): ExecutionEvent => redactDeep({
       id: randomUUID(), runId: input.runId, taskId: input.taskId, missionId: input.missionId, providerId: "codex",
-      requestedModel, effectiveModel: null, modelVerified: false, kind, timestamp: new Date().toISOString(), message, ...extra
+      requestedModel, effectiveModel: null, modelVerified: false, sessionId: extra.sessionId ?? sessionId ?? null, kind, timestamp: new Date().toISOString(), message, ...extra
     });
     const fail = (code: string, category: Parameters<typeof createStructuredError>[0]["category"], message: string, kind: ExecutionEvent["kind"] = "run.failed") =>
       make(kind, message, { error: createStructuredError({ code, category, message, retryable: false, providerId: "codex", runId: input.runId }) });
@@ -220,10 +221,22 @@ export class CodexAdapter implements ProviderAdapter {
       logBytes += Buffer.byteLength(safeLine);
       if (logFile && logBytes < MAX_LOG_BYTES) void appendFile(logFile, `${safeLine}\n`).catch(() => {});
       const parsed = parseCodexJsonlLine(rawLine, { runId: input.runId, taskId: input.taskId, missionId: input.missionId, requestedModel });
-      if (parsed.effectiveModel && parsed.modelVerified && SAFE_MODEL_ID.test(parsed.effectiveModel)) { effectiveModel = parsed.effectiveModel; modelVerified = true; }
+      if (parsed.sessionId) {
+        sessionId = parsed.sessionId;
+      }
+      if (parsed.effectiveModel && parsed.modelVerified && SAFE_MODEL_ID.test(parsed.effectiveModel)) {
+        effectiveModel = parsed.effectiveModel;
+        modelVerified = true;
+      }
       if (parsed.finalOutput !== undefined) finalOutput = redactSecrets(parsed.finalOutput);
       if (parsed.tokensUsed) tokensUsed = parsed.tokensUsed;
-      if (parsed.event && parsed.event.kind !== "run.started" && parsed.event.kind !== "run.completed") push(parsed.event);
+      if (parsed.event) {
+        if (parsed.event.kind === "run.started") {
+          push({ ...parsed.event, kind: "run.progress", sessionId: parsed.event.sessionId ?? sessionId });
+        } else if (parsed.event.kind !== "run.completed") {
+          push({ ...parsed.event, sessionId: parsed.event.sessionId ?? sessionId });
+        }
+      }
     };
 
     const finalize = (code: number | null) => {
@@ -236,17 +249,17 @@ export class CodexAdapter implements ProviderAdapter {
       const modelInfo = { effectiveModel, modelVerified };
       // Regla de carrera: si el proceso terminó con éxito antes de que la terminación surtiera efecto, prevalece el éxito real.
       if (code === 0 && !spawnError) {
-        push(make("run.completed", "Análisis Codex completado", { ...modelInfo, finalOutput: finalOutput.slice(0, OUTPUT_CAP), tokensUsed }));
+        push(make("run.completed", "Análisis Codex completado", { ...modelInfo, sessionId, finalOutput: finalOutput.slice(0, OUTPUT_CAP), tokensUsed }));
       } else if (state.cancelledReason || signal?.aborted) {
         const msg = state.cancelledReason || "Ejecución cancelada";
-        push(make("run.cancelled", msg, { ...modelInfo, error: createStructuredError({ code: "ECANCELLED", category: "cancelled", message: msg, retryable: false, providerId: "codex", runId: input.runId }) }));
+        push(make("run.cancelled", msg, { ...modelInfo, sessionId, error: createStructuredError({ code: "ECANCELLED", category: "cancelled", message: msg, retryable: false, providerId: "codex", runId: input.runId }) }));
       } else if (timedOut) {
         const msg = `Tiempo límite excedido (${timeoutMs} ms)`;
-        push(make("run.failed", msg, { ...modelInfo, error: createStructuredError({ code: "ETIMEDOUT", category: "timeout", message: msg, retryable: true, providerId: "codex", runId: input.runId }) }));
+        push(make("run.failed", msg, { ...modelInfo, sessionId, error: createStructuredError({ code: "ETIMEDOUT", category: "timeout", message: msg, retryable: true, providerId: "codex", runId: input.runId }) }));
       } else {
         const raw = redactSecrets(spawnError?.message || stderrBuf || `Proceso finalizó con código ${code ?? "desconocido"}`).slice(-1000);
         const isAuth = NOT_LOGGED_IN.test(raw) || /unauthorized|\b401\b/i.test(raw);
-        push(make("run.failed", raw, { ...modelInfo, error: createStructuredError({ code: isAuth ? "ECODEX_AUTH" : "ECODEX_EXIT", category: isAuth ? "auth" : "process", message: raw, retryable: !isAuth, providerId: "codex", runId: input.runId }) }));
+        push(make("run.failed", raw, { ...modelInfo, sessionId, error: createStructuredError({ code: isAuth ? "ECODEX_AUTH" : "ECODEX_EXIT", category: isAuth ? "auth" : "process", message: raw, retryable: !isAuth, providerId: "codex", runId: input.runId }) }));
       }
       done = true;
       wake();

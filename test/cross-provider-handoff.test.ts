@@ -866,3 +866,143 @@ test("GROS-16.12: Compatibilidad de capacidades y denegación preventiva de shel
   assert.equal(openCodeCheck.decision, "ALLOW");
   assert.match(openCodeCheck.reason, /aislamiento estricto sin capacidades de shell|cumple restricción estricta de no-shell/);
 });
+
+test("GROS-16.13: Continuidad multimodelo con preservación de sesiones, modelos y ausencia de invenciones", async () => {
+  const { repoDir, initialSha } = await createSyntheticGitRepo();
+  const grossieHome = await mkdtemp(join(tmpdir(), "grossie-e2e-session-"));
+
+  try {
+    const store = new Store(grossieHome, grossieHome);
+    await store.init();
+    const missionId = "mis-session-e2e";
+    const t1Id = "task-codex-s1";
+    const t2Id = "task-opencode-s2";
+
+    await store.change(s => {
+      s.projects.push({ id: "p1", name: "P1", workspace: repoDir, memory: "Sin excepciones", createdAt: new Date().toISOString() });
+      s.missions.push({ id: missionId, projectId: "p1", objective: "Continuidad con metadatos", createdAt: new Date().toISOString() });
+      s.tasks.push({
+        id: t1Id,
+        missionId,
+        title: "Fase 1: Codex",
+        instructions: "Analizar",
+        agentId: "codex",
+        engine: "codex",
+        requestedModel: null,
+        dependsOn: [],
+        status: "pending",
+        output: "",
+        error: null,
+        createdAt: new Date().toISOString(),
+        finishedAt: null,
+        permissions: ["read-only"]
+      });
+      s.tasks.push({
+        id: t2Id,
+        missionId,
+        title: "Fase 2: OpenCode",
+        instructions: "Continuar",
+        agentId: "opencode",
+        engine: "opencode",
+        requestedModel: "opencode/glm-5.3-flash-free",
+        dependsOn: [t1Id],
+        status: "pending",
+        output: "",
+        error: null,
+        createdAt: new Date().toISOString(),
+        finishedAt: null,
+        permissions: ["read-only"]
+      });
+    });
+
+    // Fase 1: Codex con sesión auténtica
+    const codexAdapter: ProviderAdapter = {
+      id: "codex",
+      async health() { return { providerId: "codex", installed: true, authenticated: true, version: "1.0", message: "ok", checkedAt: new Date().toISOString(), cliState: "executable" }; },
+      async capabilities() { return { providerId: "codex", models: ["gpt-5-codex"], readOnlyByDefault: true, supportsSandbox: true, supportsStreaming: true, supportsCancellation: true, supportsWorktreeIsolation: true }; },
+      async quota() { return { providerId: "codex", status: "available", confidence: "unknown", remaining: null, limit: null, unit: null, resetAt: null, source: null, sampledAt: new Date().toISOString() }; },
+      async cancel() {},
+      async *execute(input) {
+        yield {
+          id: randomUUID(), runId: input.runId, taskId: input.taskId, missionId: input.missionId, providerId: "codex",
+          requestedModel: input.requestedModel, effectiveModel: "gpt-5-codex", modelVerified: true,
+          sessionId: "thread_live_codex_789", kind: "run.started", timestamp: new Date().toISOString(), message: "Codex iniciado"
+        };
+        yield {
+          id: randomUUID(), runId: input.runId, taskId: input.taskId, missionId: input.missionId, providerId: "codex",
+          requestedModel: input.requestedModel, effectiveModel: "gpt-5-codex", modelVerified: true,
+          sessionId: "thread_live_codex_789", kind: "run.completed", timestamp: new Date().toISOString(), message: "Completado",
+          finalOutput: "Análisis Fase A completado."
+        };
+      }
+    };
+
+    await executeTask(store, t1Id, { codex: codexAdapter });
+
+    // Checkpoint intermedio de Fase A
+    const cpA = await store.createCheckpointForMission(missionId, { baseGitSha: initialSha, headGitSha: initialSha, modifiedFiles: [] });
+    const summaryA = cpA.taskSummaries.find(s => s.taskId === t1Id)!;
+    assert.equal(summaryA.sessionId, "thread_live_codex_789");
+    assert.equal(summaryA.effectiveModel, "gpt-5-codex");
+    assert.equal(summaryA.provenance?.effectiveModel, "gpt-5-codex");
+
+    // Reinicio simulado: recarga del Store desde disco
+    const storeAfterRestart = new Store(grossieHome, grossieHome);
+    await storeAfterRestart.init();
+
+    // Fase 2: OpenCode continuando desde checkpoint
+    const openCodeAdapter: ProviderAdapter = {
+      id: "opencode",
+      async health() { return { providerId: "opencode", installed: true, authenticated: true, version: "2.1", message: "ok", checkedAt: new Date().toISOString(), cliState: "executable" }; },
+      async capabilities() { return { providerId: "opencode", models: ["opencode/glm-5.3-flash-free"], readOnlyByDefault: true, supportsSandbox: true, supportsStreaming: true, supportsCancellation: true, supportsWorktreeIsolation: true }; },
+      async quota() { return { providerId: "opencode", status: "available", confidence: "unknown", remaining: null, limit: null, unit: null, resetAt: null, source: null, sampledAt: new Date().toISOString() }; },
+      async cancel() {},
+      async *execute(input) {
+        yield {
+          id: randomUUID(), runId: input.runId, taskId: input.taskId, missionId: input.missionId, providerId: "opencode",
+          requestedModel: input.requestedModel, effectiveModel: "opencode/glm-5.3-flash-free", modelVerified: true,
+          sessionId: "ses_live_opencode_456", kind: "run.started", timestamp: new Date().toISOString(), message: "OpenCode iniciado"
+        };
+        yield {
+          id: randomUUID(), runId: input.runId, taskId: input.taskId, missionId: input.missionId, providerId: "opencode",
+          requestedModel: input.requestedModel, effectiveModel: "opencode/glm-5.3-flash-free", modelVerified: true,
+          sessionId: "ses_live_opencode_456", kind: "run.completed", timestamp: new Date().toISOString(), message: "Completado",
+          finalOutput: "Continuación Fase B completada a partir de checkpoint."
+        };
+      }
+    };
+
+    await executeTask(storeAfterRestart, t2Id, { opencode: openCodeAdapter });
+
+    // Checkpoint final de misión
+    const cpFinal = await storeAfterRestart.createCheckpointForMission(missionId, { baseGitSha: initialSha, headGitSha: initialSha, modifiedFiles: [] });
+    assert.equal(cpFinal.taskSummaries.length, 2);
+
+    const s1 = cpFinal.taskSummaries.find(s => s.taskId === t1Id)!;
+    assert.equal(s1.sessionId, "thread_live_codex_789");
+    assert.equal(s1.effectiveModel, "gpt-5-codex");
+    assert.equal(s1.provenance?.effectiveModel, "gpt-5-codex");
+
+    const s2 = cpFinal.taskSummaries.find(s => s.taskId === t2Id)!;
+    assert.equal(s2.sessionId, "ses_live_opencode_456");
+    assert.equal(s2.requestedModel, "opencode/glm-5.3-flash-free");
+    assert.equal(s2.effectiveModel, "opencode/glm-5.3-flash-free");
+    assert.equal(s2.provenance?.effectiveModel, "opencode/glm-5.3-flash-free");
+
+    // Verificar persistencia total en disco al recargar
+    const storeFinal = new Store(grossieHome, grossieHome);
+    await storeFinal.init();
+    const diskTasks = storeFinal.snapshot().tasks;
+    const diskT1 = diskTasks.find(t => t.id === t1Id)!;
+    const diskT2 = diskTasks.find(t => t.id === t2Id)!;
+
+    assert.equal(diskT1.sessionId, "thread_live_codex_789");
+    assert.equal(diskT1.effectiveModel, "gpt-5-codex");
+    assert.equal(diskT2.sessionId, "ses_live_opencode_456");
+    assert.equal(diskT2.requestedModel, "opencode/glm-5.3-flash-free");
+    assert.equal(diskT2.effectiveModel, "opencode/glm-5.3-flash-free");
+  } finally {
+    await rm(repoDir, { recursive: true, force: true });
+    await rm(grossieHome, { recursive: true, force: true });
+  }
+});

@@ -14,6 +14,7 @@ import {
   OpenCodeAdapter,
   SAFE_OPENCODE_MODEL_ID
 } from "../src/adapters/opencode.ts";
+import { parseOpenCodeJsonlLine } from "../src/adapters/opencode-jsonl.ts";
 import { resolveOpenCodeCommand, resolveShimEntrypoint } from "../src/adapters/command-resolver.ts";
 import {
   buildSafeOpenCodeEnv,
@@ -737,6 +738,8 @@ test("10. Persistencia de eventos, resultados y checkpoints tras ejecución de O
     const task = snap.tasks.find(t => t.id === taskId)!;
     assert.equal(task.status, "completed");
     assert.equal(task.error, null);
+    assert.equal(task.sessionId, "ses_store_1", "OpenCode sessionID debe propagarse a task.sessionId");
+    assert.equal(task.effectiveModel, "github-copilot/gpt-4.1", "OpenCode modelID debe propagarse a task.effectiveModel");
     assert.match(task.output, /Diagnóstico OpenCode: contratos y persistencia verificados/);
     assert.ok(snap.events.some(e => e.kind === "task.started" && e.message.includes("OpenCode")));
     assert.ok(snap.events.some(e => e.kind === "task.completed" && e.message.includes("github-copilot/gpt-4.1")));
@@ -744,9 +747,16 @@ test("10. Persistencia de eventos, resultados y checkpoints tras ejecución de O
     // Crear checkpoint y exportar handoff verificando que el resultado de OpenCode persiste tras reinicio
     const cp = await store.createCheckpointForMission(missionId);
     assert.ok(cp.taskSummaries.some(t => t.taskId === taskId && t.status === "completed"));
+    const cpSummary = cp.taskSummaries.find(t => t.taskId === taskId)!;
+    assert.equal(cpSummary.sessionId, "ses_store_1");
+    assert.equal(cpSummary.effectiveModel, "github-copilot/gpt-4.1");
+    assert.equal(cpSummary.provenance?.effectiveModel, "github-copilot/gpt-4.1");
 
     const reloadedStore = new Store(dir, dir);
     await reloadedStore.init();
+    const reloadedTask = reloadedStore.snapshot().tasks.find(t => t.id === taskId)!;
+    assert.equal(reloadedTask.sessionId, "ses_store_1");
+    assert.equal(reloadedTask.effectiveModel, "github-copilot/gpt-4.1");
     const handoffMd = await reloadedStore.exportCheckpointMarkdown(cp.id);
     assert.match(handoffMd, /Auditar arquitectura con OpenCode/);
     assert.match(handoffMd, /Diagnóstico OpenCode: contratos y persistencia verificados/);
@@ -1209,6 +1219,8 @@ test("14. Preparación de misión E2E en fixture aislado (README.md sintético),
     const finalTask = stateSnap.tasks.find(t => t.id === taskId)!;
     assert.equal(finalTask.status, "completed");
     assert.equal(finalTask.error, null);
+    assert.equal(finalTask.sessionId, "ses_e2e_safe_1", "El sessionID emitido debe propagarse a finalTask.sessionId");
+    assert.equal(finalTask.effectiveModel, "opencode/glm-5.3-flash-free", "El modelo efectivo debe propagarse a finalTask.effectiveModel");
     assert.match(finalTask.output, /El fixture contiene documentación técnica sintética/);
 
     // 14h. Verificar persistencia de eventos y archivo de registro JSONL en disco
@@ -1230,6 +1242,9 @@ test("14. Preparación de misión E2E en fixture aislado (README.md sintético),
     const taskSummary = checkpoint.taskSummaries.find(ts => ts.taskId === taskId)!;
     assert.equal(taskSummary.status, "completed");
     assert.equal(taskSummary.hasOutput, true);
+    assert.equal(taskSummary.sessionId, "ses_e2e_safe_1", "taskSummary en checkpoint debe conservar sessionId");
+    assert.equal(taskSummary.effectiveModel, "opencode/glm-5.3-flash-free", "taskSummary debe conservar effectiveModel");
+    assert.equal(taskSummary.provenance?.effectiveModel, "opencode/glm-5.3-flash-free");
     assert.match(taskSummary.summary, /El fixture contiene documentación técnica sintética/);
 
     const reloadedStore = new Store(grossieHome, grossieHome);
@@ -1241,4 +1256,35 @@ test("14. Preparación de misión E2E en fixture aislado (README.md sintético),
     await rm(fixtureDir, { recursive: true, force: true });
     await rm(grossieHome, { recursive: true, force: true });
   }
+});
+
+test("15. Tolerancia y extracción de variantes de sessionId y modelo en parseOpenCodeJsonlLine", () => {
+  const ctx = {
+    runId: "run-p-1",
+    taskId: "task-p-1",
+    missionId: "mis-p-1",
+    requestedModel: "opencode/glm-5.3-flash-free"
+  };
+
+  // Variantes de sessionId: sessionID, sessionId, session_id, thread_id, session.id, part.sessionID
+  const line1 = parseOpenCodeJsonlLine('{"type":"step_start","sessionID":"ses_var_1","providerID":"opencode","modelID":"glm-5.3-flash-free"}', ctx);
+  assert.equal(line1.sessionId, "ses_var_1");
+  assert.equal(line1.effectiveModel, "opencode/glm-5.3-flash-free");
+
+  const line2 = parseOpenCodeJsonlLine('{"type":"session","session_id":"ses_var_2","model":"openai/gpt-5"}', ctx);
+  assert.equal(line2.sessionId, "ses_var_2");
+  assert.equal(line2.effectiveModel, "openai/gpt-5");
+
+  const line3 = parseOpenCodeJsonlLine('{"type":"session.started","session":{"id":"ses_var_3"},"info":{"model":"anthropic/claude-3-7-sonnet"}}', ctx);
+  assert.equal(line3.sessionId, "ses_var_3");
+  assert.equal(line3.effectiveModel, "anthropic/claude-3-7-sonnet");
+
+  const line4 = parseOpenCodeJsonlLine('{"type":"turn.started","thread_id":"thread_var_4","part":{"modelID":"gemini-2.5-pro","providerID":"google"}}', ctx);
+  assert.equal(line4.sessionId, "thread_var_4");
+  assert.equal(line4.effectiveModel, "google/gemini-2.5-pro");
+
+  // Línea sin sesión ni modelo: ambos null sin fabricar valores
+  const lineEmpty = parseOpenCodeJsonlLine('{"type":"step_start"}', ctx);
+  assert.equal(lineEmpty.sessionId, null);
+  assert.equal(lineEmpty.effectiveModel, null);
 });

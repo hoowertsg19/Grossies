@@ -128,7 +128,11 @@ async function runPhaseAWorker(): Promise<void> {
   console.log(`\n  >> [Proceso A PID ${process.pid}]: Iniciado en entorno de proceso aislado`);
   let result: PhaseResult;
   try {
-    result = await runPhaseA(opts, { codex: new CodexAdapter() }, l => console.log(`     [Proceso A PID ${process.pid}]: ${l}`));
+    result = await runPhaseA(
+      opts,
+      { codex: new CodexAdapter({ logDir: join(opts.grossieHome, "logs") }) },
+      l => console.log(`     [Proceso A PID ${process.pid}]: ${l}`)
+    );
   } catch (e) {
     result = { ok: false, reason: redactSecrets(e instanceof Error ? e.message : String(e)) };
   }
@@ -147,7 +151,14 @@ async function runPhaseBWorker(): Promise<void> {
   try {
     result = await runPhaseB(
       opts,
-      { adapters: { opencode: new OpenCodeAdapter({ defaultModel: model }) } },
+      {
+        adapters: {
+          opencode: new OpenCodeAdapter({
+            defaultModel: model,
+            logDir: join(opts.grossieHome, "logs")
+          })
+        }
+      },
       l => console.log(`     [Proceso B PID ${process.pid}]: ${l}`)
     );
   } catch (e) {
@@ -250,6 +261,7 @@ async function main(): Promise<void> {
         instructions: "Lee README.md y src/calculator.ts. Identifica los requisitos clave y comprueba si los límites de descuento están protegidos. No modifiques ningún archivo.",
         agentId: "codex",
         engine: "codex",
+        requestedModel: null,
         dependsOn: [],
         status: "pending",
         output: "",
@@ -265,6 +277,7 @@ async function main(): Promise<void> {
         instructions: "Continúa el análisis a partir del checkpoint recibido de Codex. Evalúa los casos de borde para 0% y 100% de descuento. No modifiques ningún archivo.",
         agentId: "opencode",
         engine: "opencode",
+        requestedModel: openCodeModel,
         dependsOn: [task1Id],
         status: "pending",
         output: "",
