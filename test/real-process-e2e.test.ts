@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -8,6 +8,7 @@ import { Store } from "../src/store.ts";
 import { runGitCommand } from "../src/worktree/index.ts";
 import { buildContext } from "../src/context.ts";
 import { buildHandoffPackage } from "../src/handoff.ts";
+import { generateSyntheticFixtureFiles, runNodeTest } from "../scripts/e2e-handoff-core.ts";
 
 function isProcessAlive(pid: number): boolean {
   if (pid <= 0 || !Number.isInteger(pid)) return false;
@@ -373,4 +374,51 @@ test("GROS-16-E2E.3: Modo DRY-RUN ejecuta con cero llamadas a modelos y no modif
   const gitCheck = await runGitCommand(["status", "--porcelain"], process.cwd());
   // Solo los archivos rastreados en git deben estar limpios o sin cambios no confirmados
   assert.doesNotMatch(gitCheck.stdout, /fatal:/);
+});
+
+test("GROS-16-E2E.4: Fixture sintético generado en UTF-8 ejecuta con éxito sus 5 pruebas deterministas (exitCode 0)", async () => {
+  const fixtureDir = await mkdtemp(join(tmpdir(), "grossie-fixture-regression-"));
+  try {
+    const files = await generateSyntheticFixtureFiles(fixtureDir);
+
+    // 1. Verificar existencia de archivos generados
+    assert.ok(files.readmePath.endsWith("README.md"));
+    assert.ok(files.codePath.endsWith(join("src", "calculator.ts")));
+    assert.ok(files.testPath.endsWith(join("test", "calculator.test.ts")));
+
+    // 2. Verificar que la ruta de importación sea la ruta relativa correcta '../src/calculator.ts'
+    const testContent = await readFile(files.testPath, "utf8");
+    assert.match(
+      testContent,
+      /from\s+["']\.\.\/src\/calculator\.ts["']/,
+      "El test debe importar '../src/calculator.ts' en lugar de './calculator.ts'"
+    );
+    assert.doesNotMatch(
+      testContent,
+      /from\s+["']\.\/calculator\.ts["']/,
+      "No debe contener la ruta defectuosa './calculator.ts'"
+    );
+
+    // 3. Verificar codificación UTF-8 limpia en disco (sin corrupción de 'inválido')
+    const codeBuf = await readFile(files.codePath);
+    const testBuf = await readFile(files.testPath);
+    const utf8Invalido = Buffer.from("inválido", "utf8"); // 0x69, 0x6e, 0x76, 0xc3, 0xa1, 0x6c, 0x69, 0x64, 0x6f
+    assert.ok(codeBuf.includes(utf8Invalido), "src/calculator.ts debe contener 'inválido' en UTF-8 (0xc3 0xa1)");
+    assert.ok(testBuf.includes(utf8Invalido), "test/calculator.test.ts debe contener 'inválido' en UTF-8 (0xc3 0xa1)");
+
+    // 4. Ejecución real de las pruebas con Node.js sin intervención manual
+    const testExec = await runNodeTest(fixtureDir);
+    assert.equal(testExec.ok, true, `Las pruebas del fixture deben ser exitosas: ${testExec.stderr}`);
+    assert.equal(testExec.exitCode, 0, `exitCode debe ser 0: ${testExec.stderr}`);
+
+    // 5. Verificar que se ejecuten y aprueben exactamente las 5 pruebas requeridas
+    assert.match(testExec.stdout, /calculateDiscount: 0% de descuento conserva importe/);
+    assert.match(testExec.stdout, /calculateDiscount: 100% de descuento devuelve 0/);
+    assert.match(testExec.stdout, /calculateDiscount: 20% de descuento sobre 1000 centavos devuelve 800/);
+    assert.match(testExec.stdout, /calculateDiscount: rechaza porcentaje negativo/);
+    assert.match(testExec.stdout, /calculateDiscount: rechaza porcentaje superior a 100/);
+    assert.match(testExec.stdout, /pass (?:5|\b5\b)/i);
+  } finally {
+    await rm(fixtureDir, { recursive: true, force: true });
+  }
 });

@@ -32,7 +32,7 @@
  *   node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/prepare-handoff-e2e.ts --execute
  */
 
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -49,7 +49,11 @@ import { Store } from "../src/store.ts";
 import { redactSecrets } from "../src/adapters/redaction.ts";
 import {
   DEFAULT_WORKER_TIMEOUT_MS,
+  SYNTHETIC_FIXTURE_CODE,
+  SYNTHETIC_FIXTURE_README,
+  SYNTHETIC_FIXTURE_TEST,
   cleanupResources,
+  generateSyntheticFixtureFiles,
   launchNodeWorker,
   orchestrate,
   runPhaseA,
@@ -59,55 +63,12 @@ import {
   type PhaseResult
 } from "./e2e-handoff-core.ts";
 
-const SYNTHETIC_FIXTURE_README = `# Fixture Sintético GROS-16: Calculadora Monetaria
-
-Este proyecto contiene una biblioteca mínima para cálculos de descuentos comerciales.
-Requisitos:
-1. Toda operación monetaria se procesa en centavos enteros para evitar errores de coma flotante.
-2. La función calculateDiscount(cents, discountPercent) debe rechazar porcentajes menores a 0 o mayores a 100 con Error("Porcentaje de descuento inválido").
-3. Un descuento del 0% devuelve el importe original intacto.
-4. Un descuento del 100% devuelve 0 centavos.
-`;
-
-const SYNTHETIC_FIXTURE_CODE = `/**
- * Calcula el importe con descuento aplicado en centavos enteros.
- */
-export function calculateDiscount(cents: number, discountPercent: number): number {
-  if (!Number.isInteger(cents) || cents < 0) {
-    throw new Error("Importe en centavos debe ser un entero positivo");
-  }
-  if (typeof discountPercent !== "number" || discountPercent < 0 || discountPercent > 100) {
-    throw new Error("Porcentaje de descuento inválido");
-  }
-  const discount = Math.round((cents * discountPercent) / 100);
-  return cents - discount;
-}
-`;
-
-const SYNTHETIC_FIXTURE_TEST = `import { test } from "node:test";
-import assert from "node:assert/strict";
-import { calculateDiscount } from "./calculator.ts";
-
-test("calculateDiscount: 0% de descuento conserva importe", () => {
-  assert.equal(calculateDiscount(1000, 0), 1000);
-});
-
-test("calculateDiscount: 100% de descuento devuelve 0", () => {
-  assert.equal(calculateDiscount(5000, 100), 0);
-});
-
-test("calculateDiscount: 20% de descuento sobre 1000 centavos devuelve 800", () => {
-  assert.equal(calculateDiscount(1000, 20), 800);
-});
-
-test("calculateDiscount: rechaza porcentaje negativo", () => {
-  assert.throws(() => calculateDiscount(1000, -5), /Porcentaje de descuento inválido/);
-});
-
-test("calculateDiscount: rechaza porcentaje superior a 100", () => {
-  assert.throws(() => calculateDiscount(1000, 150), /Porcentaje de descuento inválido/);
-});
-`;
+export {
+  SYNTHETIC_FIXTURE_README,
+  SYNTHETIC_FIXTURE_CODE,
+  SYNTHETIC_FIXTURE_TEST,
+  generateSyntheticFixtureFiles
+};
 
 function isProcessAlive(pid: number): boolean {
   if (pid <= 0 || !Number.isInteger(pid)) return false;
@@ -247,11 +208,7 @@ async function main(): Promise<void> {
   const grossieHome = await mkdtemp(join(tmpdir(), "grossie-gros16-home-"));
 
   try {
-    await mkdir(join(fixtureDir, "src"), { recursive: true });
-    await mkdir(join(fixtureDir, "test"), { recursive: true });
-    await writeFile(join(fixtureDir, "README.md"), SYNTHETIC_FIXTURE_README, "utf8");
-    await writeFile(join(fixtureDir, "src", "calculator.ts"), SYNTHETIC_FIXTURE_CODE, "utf8");
-    await writeFile(join(fixtureDir, "test", "calculator.test.ts"), SYNTHETIC_FIXTURE_TEST, "utf8");
+    await generateSyntheticFixtureFiles(fixtureDir);
 
     await runGit(["init", "-b", "main"], fixtureDir);
     await runGit(["config", "user.name", "Grossie Pipeline"], fixtureDir);

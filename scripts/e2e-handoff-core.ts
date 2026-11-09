@@ -12,7 +12,7 @@
  * en disco por su cuenta.
  */
 
-import { readFile, rm } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -52,6 +52,83 @@ type Logger = (line: string) => void;
 const ok = (): PhaseResult => ({ ok: true, reason: null });
 const fail = (reason: string): PhaseResult => ({ ok: false, reason: redactSecrets(reason).slice(0, 800) });
 const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+export const SYNTHETIC_FIXTURE_README = `# Fixture Sintético GROS-16: Calculadora Monetaria
+
+Este proyecto contiene una biblioteca mínima para cálculos de descuentos comerciales.
+Requisitos:
+1. Toda operación monetaria se procesa en centavos enteros para evitar errores de coma flotante.
+2. La función calculateDiscount(cents, discountPercent) debe rechazar porcentajes menores a 0 o mayores a 100 con Error("Porcentaje de descuento inválido").
+3. Un descuento del 0% devuelve el importe original intacto.
+4. Un descuento del 100% devuelve 0 centavos.
+`;
+
+export const SYNTHETIC_FIXTURE_CODE = `/**
+ * Calcula el importe con descuento aplicado en centavos enteros.
+ */
+export function calculateDiscount(cents: number, discountPercent: number): number {
+  if (!Number.isInteger(cents) || cents < 0) {
+    throw new Error("Importe en centavos debe ser un entero positivo");
+  }
+  if (typeof discountPercent !== "number" || discountPercent < 0 || discountPercent > 100) {
+    throw new Error("Porcentaje de descuento inválido");
+  }
+  const discount = Math.round((cents * discountPercent) / 100);
+  return cents - discount;
+}
+`;
+
+export const SYNTHETIC_FIXTURE_TEST = `import { test } from "node:test";
+import assert from "node:assert/strict";
+import { calculateDiscount } from "../src/calculator.ts";
+
+test("calculateDiscount: 0% de descuento conserva importe", () => {
+  assert.equal(calculateDiscount(1000, 0), 1000);
+});
+
+test("calculateDiscount: 100% de descuento devuelve 0", () => {
+  assert.equal(calculateDiscount(5000, 100), 0);
+});
+
+test("calculateDiscount: 20% de descuento sobre 1000 centavos devuelve 800", () => {
+  assert.equal(calculateDiscount(1000, 20), 800);
+});
+
+test("calculateDiscount: rechaza porcentaje negativo", () => {
+  assert.throws(() => calculateDiscount(1000, -5), /Porcentaje de descuento inválido/);
+});
+
+test("calculateDiscount: rechaza porcentaje superior a 100", () => {
+  assert.throws(() => calculateDiscount(1000, 150), /Porcentaje de descuento inválido/);
+});
+`;
+
+/**
+ * Genera los archivos del fixture sintético en UTF-8 con estructura canónica:
+ * - README.md
+ * - src/calculator.ts
+ * - test/calculator.test.ts (importando ../src/calculator.ts)
+ */
+export async function generateSyntheticFixtureFiles(fixtureDir: string): Promise<{
+  readmePath: string;
+  codePath: string;
+  testPath: string;
+}> {
+  const srcDir = join(fixtureDir, "src");
+  const testDir = join(fixtureDir, "test");
+  await mkdir(srcDir, { recursive: true });
+  await mkdir(testDir, { recursive: true });
+
+  const readmePath = join(fixtureDir, "README.md");
+  const codePath = join(srcDir, "calculator.ts");
+  const testPath = join(testDir, "calculator.test.ts");
+
+  await writeFile(readmePath, SYNTHETIC_FIXTURE_README, "utf8");
+  await writeFile(codePath, SYNTHETIC_FIXTURE_CODE, "utf8");
+  await writeFile(testPath, SYNTHETIC_FIXTURE_TEST, "utf8");
+
+  return { readmePath, codePath, testPath };
+}
 
 /**
  * Entorno del verificador. Si el orquestador corre dentro de `node --test`, hereda
