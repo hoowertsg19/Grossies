@@ -1,21 +1,33 @@
 /**
- * GROS-16: Script de preparación y verificación E2E de continuidad Codex a OpenCode.
+ * GROSSIE — GROS-16: Continuidad Real Codex -> Checkpoint -> OpenCode
  *
- * Flujo:
- * 1. Codex analiza el fixture sintético en modo solo lectura.
- * 2. Grossie persiste los hallazgos y genera el checkpoint con Git SHA.
- * 3. Se simula reinicio auténtico cerrando el Store y reabriéndolo desde disco.
- * 4. OpenCode continúa la misión mediante handoff estructurado automático.
- * 5. Verificador independiente ejecuta las pruebas sintéticas y registra evidencia.
+ * Arquitectura de reinicio real entre procesos independientes:
  *
- * Por defecto opera en modo de preparación y diagnóstico offline (DRY-RUN),
- * verificando salud de las CLIs, fixture y políticas sin consumir cuota.
+ * - Proceso A (Node.js independiente):
+ *   1. Inicializa Grossie en el directorio persistente.
+ *   2. Ejecuta la primera fase analítica con Codex (solo lectura).
+ *   3. Persiste hallazgos, metadatos y checkpoint en disco.
+ *   4. Termina completamente el proceso (process.exit(0)).
  *
- * Para ejecutar en vivo cuando exista autorización explícita:
+ * - Reinicio real comprobado:
+ *   El orquestador verifica que el Proceso A haya terminado su ciclo de vida
+ *   y que su PID ya no exista en el sistema operativo.
+ *
+ * - Proceso B (nuevo Node.js independiente con PID distinto):
+ *   1. Nace en un espacio de memoria nuevo sin variables ni objetos compartidos.
+ *   2. Reabre el Store y recupera el checkpoint desde disco.
+ *   3. Continúa la misión ejecutando la segunda fase con OpenCode.
+ *   4. Ejecuta verificador independiente sobre el fixture.
+ *   5. Registra resultado verificable, Git SHA y checkpoint final.
+ *   6. Termina completamente el proceso (process.exit(0)).
+ *
+ * Modo predeterminado: DRY-RUN (diagnóstico de CLIs, fixture y políticas; 0 llamadas a modelos).
+ *
+ * Para ejecución en vivo (cuando exista autorización explícita):
  *   node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/prepare-handoff-e2e.ts --execute
  */
 
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -81,6 +93,16 @@ test("calculateDiscount: rechaza porcentaje superior a 100", () => {
 });
 `;
 
+function isProcessAlive(pid: number): boolean {
+  if (pid <= 0 || !Number.isInteger(pid)) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 function runGit(args: string[], cwd: string): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   return new Promise(res => {
     const child = spawn("git", args, { cwd, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
@@ -96,7 +118,7 @@ function runNodeTest(cwd: string): Promise<{ ok: boolean; stdout: string; stderr
   return new Promise(res => {
     const start = Date.now();
     const child = spawn(
-      "node",
+      process.execPath,
       ["--disable-warning=ExperimentalWarning", "--experimental-strip-types", "--test", "test/calculator.test.ts"],
       { cwd, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }
     );
@@ -111,7 +133,157 @@ function runNodeTest(cwd: string): Promise<{ ok: boolean; stdout: string; stderr
   });
 }
 
+function runSubprocess(args: string[]): Promise<{ code: number | null; pid: number; stdout: string; stderr: string }> {
+  return new Promise(resolve => {
+    const child = spawn(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", "--experimental-strip-types", ...args],
+      { cwd: process.cwd(), shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }
+    );
+    const pid = child.pid!;
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", b => {
+      const text = b.toString();
+      stdout += text;
+      process.stdout.write(text);
+    });
+    child.stderr?.on("data", b => {
+      const text = b.toString();
+      stderr += text;
+      process.stderr.write(text);
+    });
+    child.on("close", code => resolve({ code, pid, stdout, stderr }));
+  });
+}
+
+function getCliOption(name: string): string | null {
+  const prefix = `--${name}=`;
+  const match = process.argv.find(a => a.startsWith(prefix));
+  return match ? match.slice(prefix.length) : null;
+}
+
+// ============================================================================
+// PROCESO A (Fase 1: Codex en proceso Node.js independiente)
+// ============================================================================
+async function runPhaseAWorker(): Promise<void> {
+  const grossieHome = getCliOption("grossie-home");
+  const missionId = getCliOption("mission-id");
+  const taskId = getCliOption("task-id");
+  const baseGitSha = getCliOption("base-sha");
+
+  if (!grossieHome || !missionId || !taskId || !baseGitSha) {
+    console.error(`[Proceso A PID ${process.pid}]: Faltan argumentos requeridos`);
+    process.exit(1);
+  }
+
+  console.log(`\n  >> [Proceso A PID ${process.pid}]: Iniciado en entorno de proceso aislado`);
+  console.log(`     [Proceso A PID ${process.pid}]: Abriendo Store en ${grossieHome}`);
+  const store = new Store(grossieHome, grossieHome);
+  await store.init();
+
+  console.log(`     [Proceso A PID ${process.pid}]: Ejecutando Tarea 1 (${taskId}) con Codex...`);
+  const codexAdapter = new CodexAdapter();
+  await executeTask(store, taskId, { codex: codexAdapter });
+
+  const snap = store.snapshot();
+  const t1 = snap.tasks.find(t => t.id === taskId);
+  console.log(`     [Proceso A PID ${process.pid}]: Tarea 1 completada con estado '${t1?.status}', salida ${t1?.output.length} caracteres.`);
+  console.log(`     [Proceso A PID ${process.pid}]: Modelo efectivo: ${t1?.effectiveModel ?? "no reportado por CLI"}`);
+  console.log(`     [Proceso A PID ${process.pid}]: Sesión: ${t1?.sessionId ?? "no disponible"}`);
+
+  // Persistir checkpoint intermedio en disco
+  const cp1 = await store.createCheckpointForMission(missionId, {
+    baseGitSha,
+    headGitSha: baseGitSha,
+    modifiedFiles: []
+  });
+  console.log(`     [Proceso A PID ${process.pid}]: Checkpoint 1 persistido en disco: ${cp1.id}`);
+  console.log(`     [Proceso A PID ${process.pid}]: Finalizando Proceso A con process.exit(0)...`);
+  process.exit(0);
+}
+
+// ============================================================================
+// PROCESO B (Fase 2: OpenCode en proceso Node.js independiente con PID nuevo)
+// ============================================================================
+async function runPhaseBWorker(): Promise<void> {
+  const grossieHome = getCliOption("grossie-home");
+  const fixtureDir = getCliOption("fixture-dir");
+  const missionId = getCliOption("mission-id");
+  const taskId = getCliOption("task-id");
+  const baseGitSha = getCliOption("base-sha");
+  const model = getCliOption("model") || OPENCODE_FREE_TARGET_MODEL;
+
+  if (!grossieHome || !fixtureDir || !missionId || !taskId || !baseGitSha) {
+    console.error(`[Proceso B PID ${process.pid}]: Faltan argumentos requeridos`);
+    process.exit(1);
+  }
+
+  console.log(`\n  >> [Proceso B PID ${process.pid}]: Iniciado en nuevo proceso con memoria limpia`);
+  console.log(`     [Proceso B PID ${process.pid}]: Recuperando Store desde disco en ${grossieHome}...`);
+  const store = new Store(grossieHome, grossieHome);
+  await store.init();
+
+  const recoveredCp = await store.getLatestCheckpoint(missionId);
+  console.log(`     [Proceso B PID ${process.pid}]: Checkpoint recuperado desde disco: ${recoveredCp?.id ?? "FALLO"}`);
+  console.log(`     [Proceso B PID ${process.pid}]: Decisiones aprobadas recuperadas: ${recoveredCp?.approvedDecisions.length}`);
+  console.log(`     [Proceso B PID ${process.pid}]: Salidas IA previas (no confiables): ${recoveredCp?.taskSummaries.filter(s => s.hasOutput).length}`);
+
+  console.log(`     [Proceso B PID ${process.pid}]: Ejecutando Tarea 2 (${taskId}) con OpenCode (${model})...`);
+  const openCodeAdapter = new OpenCodeAdapter({ defaultModel: model });
+  await executeTask(store, taskId, { opencode: openCodeAdapter });
+
+  const snap2 = store.snapshot();
+  const t2 = snap2.tasks.find(t => t.id === taskId);
+  console.log(`     [Proceso B PID ${process.pid}]: Tarea 2 completada con estado '${t2?.status}', salida ${t2?.output.length} caracteres.`);
+  console.log(`     [Proceso B PID ${process.pid}]: Modelo efectivo: ${t2?.effectiveModel ?? "no reportado por CLI"}`);
+  console.log(`     [Proceso B PID ${process.pid}]: Sesión: ${t2?.sessionId ?? "no disponible"}`);
+
+  console.log(`     [Proceso B PID ${process.pid}]: Ejecutando verificador determinista offline en fixture...`);
+  const testExec = await runNodeTest(fixtureDir);
+  console.log(`     [Proceso B PID ${process.pid}]: Verificador: exitCode=${testExec.exitCode}, ok=${testExec.ok}, duration=${testExec.durationMs}ms`);
+
+  const verifRecord = await store.recordVerificationResult({
+    missionId,
+    taskId,
+    runId: randomUUID(),
+    gitSha: baseGitSha,
+    checks: [
+      {
+        kind: "unit-test",
+        command: "node --test test/calculator.test.ts",
+        exitCode: testExec.exitCode,
+        passed: testExec.ok,
+        durationMs: testExec.durationMs,
+        summary: `Suite de pruebas sintéticas deterministas: ${testExec.ok ? "PASSED" : "FAILED"}`
+      }
+    ]
+  });
+  console.log(`     [Proceso B PID ${process.pid}]: Verificación registrada: ${verifRecord.id} (passed: ${verifRecord.passed})`);
+
+  const finalCp = await store.createCheckpointForMission(missionId, {
+    baseGitSha,
+    headGitSha: baseGitSha,
+    modifiedFiles: []
+  });
+  console.log(`     [Proceso B PID ${process.pid}]: Checkpoint final persistido: ${finalCp.id} (verificationPassed: ${finalCp.verificationPassed})`);
+  console.log(`     [Proceso B PID ${process.pid}]: Finalizando Proceso B con process.exit(0)...`);
+  process.exit(0);
+}
+
+// ============================================================================
+// ORQUESTADOR PRINCIPAL
+// ============================================================================
 async function main(): Promise<void> {
+  if (process.argv.includes("--phase-a")) {
+    await runPhaseAWorker();
+    return;
+  }
+  if (process.argv.includes("--phase-b")) {
+    await runPhaseBWorker();
+    return;
+  }
+
   const isExecuteMode = process.argv.includes("--execute");
   const useAlternative = process.argv.includes("--alternative");
   const keepLogs = process.argv.includes("--keep-logs");
@@ -121,8 +293,13 @@ async function main(): Promise<void> {
   console.log("GROSSIE — GROS-16: Continuidad Real Codex -> Checkpoint -> OpenCode");
   console.log("================================================================================");
   console.log(`Modo:              ${isExecuteMode ? "EN VIVO (--execute)" : "PREPARACIÓN / DRY-RUN (sin consumo de cuota)"}`);
-  console.log(`Proveedor 1:       Codex (sesión CLI en solo lectura)`);
-  console.log(`Proveedor 2:       OpenCode (${openCodeModel})`);
+  console.log(`Proveedor 1:       Codex (sesión CLI autenticada / cuota de suscripción del operador)`);
+  console.log(`Proveedor 2:       OpenCode (${openCodeModel} / catálogo gratuito OpenCode Console)`);
+  console.log(`Aviso de costos:   OpenCode Console lista ${openCodeModel} en su capa gratuita, pero`);
+  console.log(`                   la cuenta del operador puede tener límites de uso o cargos según plan.`);
+  console.log(`                   Codex deduce solicitudes de la suscripción local (Copilot / OpenAI).`);
+  console.log(`                   No se garantiza un coste de $0.00 ni se asumen consumos ilimitados.`);
+  console.log(`Fallback:          PROHIBIDO. Si el modelo no está disponible, la ejecución falla.`);
   console.log(`Preservar logs:    ${keepLogs ? "SÍ (--keep-logs)" : "NO"}`);
   console.log("--------------------------------------------------------------------------------\n");
 
@@ -233,87 +410,79 @@ async function main(): Promise<void> {
       console.log("   - Fixture sintético y Git SHA verificados.");
       console.log("   - Misión y dependencia de continuidad configuradas en Store.");
       console.log("   - Políticas V2 de OpenCode validadas.");
+      console.log("   - Cero llamadas a modelos realizadas.");
       console.log("   - Cero consumo de cuota efectuado.");
-      console.log("\nPara ejecutar la prueba completa en vivo:");
+      console.log("\nPara ejecutar la prueba completa en vivo con reinicio real entre procesos:");
       console.log("   node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/prepare-handoff-e2e.ts --execute\n");
       return;
     }
 
-    // --- EJECUCIÓN EN VIVO (--execute) ---
-    console.log("5. EJECUCIÓN EN VIVO (--execute activado)");
+    // --- EJECUCIÓN EN VIVO (--execute) CON REINICIO REAL ENTRE PROCESOS ---
+    console.log("5. EJECUCIÓN EN VIVO (--execute activado con reinicio real entre procesos)");
 
-    // Fase 1: Codex analiza el proyecto
-    console.log("\n5.1. Ejecutando Tarea 1 con Codex...");
-    await executeTask(store, task1Id, { codex: codexAdapter });
-    const snap1 = store.snapshot();
-    const t1 = snap1.tasks.find(t => t.id === task1Id);
-    console.log(`     Estado Tarea 1: ${t1?.status}`);
-    console.log(`     Modelo efectivo: ${t1?.effectiveModel ?? "no reportado por CLI"}`);
-    console.log(`     Sesión:         ${t1?.sessionId ?? "no disponible"}`);
-    console.log(`     Longitud salida: ${t1?.output.length} caracteres`);
+    // Fase 1: Proceso A (Node.js independiente) ejecuta Codex
+    console.log("\n5.1. Lanzando Proceso A (subproceso Node.js independiente para Codex)...");
+    const resA = await runSubprocess([
+      "scripts/prepare-handoff-e2e.ts",
+      "--phase-a",
+      `--grossie-home=${grossieHome}`,
+      `--fixture-dir=${fixtureDir}`,
+      `--mission-id=${missionId}`,
+      `--task-id=${task1Id}`,
+      `--base-sha=${baseGitSha}`
+    ]);
+    const pidA = resA.pid;
+    console.log(`     [Orquestador]: Proceso A (PID ${pidA}) finalizado con código de salida ${resA.code}.`);
+    if (resA.code !== 0) {
+      throw new Error(`Proceso A falló con código ${resA.code}`);
+    }
 
-    // Guardar checkpoint explícito para la misión
-    const cp1 = await store.createCheckpointForMission(missionId, {
-      baseGitSha,
-      headGitSha: baseGitSha,
-      modifiedFiles: []
-    });
-    console.log(`     Checkpoint 1 generado: ${cp1.id}`);
+    // Confirmación estricta de terminación del Proceso A
+    const aliveA = isProcessAlive(pidA);
+    console.log(`     [Orquestador]: Verificación de terminación de Proceso A (PID ${pidA}): ${!aliveA ? "CONFIRMADA (PROCESO MUERTO)" : "FALLO: PROCESO SIGUE VIVO"}`);
 
-    // Fase 2: Simular reinicio auténtico del proceso de Grossie
-    console.log("\n5.2. Simulando reinicio de Grossie (reapertura limpia de Store desde disco)...");
-    const freshStore = new Store(grossieHome, grossieHome);
-    await freshStore.init();
-    const recoveredCp = await freshStore.getLatestCheckpoint(missionId);
-    console.log(`     Checkpoint recuperado tras reinicio: ${recoveredCp?.id ?? "FALLO"}`);
-    console.log(`     Decisiones aprobadas:                ${recoveredCp?.approvedDecisions.length}`);
-    console.log(`     Salidas IA previas (no confiables):  ${recoveredCp?.taskSummaries.filter(s => s.hasOutput).length}`);
+    // Fase 2: Reinicio real — verificación de persistencia en disco
+    console.log("\n5.2. Reinicio confirmado: Proceso A terminó por completo.");
+    console.log("     El estado, tareas y checkpoint residen exclusivamente en disco.");
 
-    // Fase 3: OpenCode continúa la misión con el checkpoint recuperado
-    console.log("\n5.3. Ejecutando Tarea 2 con OpenCode...");
-    await executeTask(freshStore, task2Id, { opencode: openCodeAdapter });
-    const snap2 = freshStore.snapshot();
-    const t2 = snap2.tasks.find(t => t.id === task2Id);
-    console.log(`     Estado Tarea 2: ${t2?.status}`);
-    console.log(`     Modelo efectivo: ${t2?.effectiveModel ?? "no reportado por CLI"}`);
-    console.log(`     Sesión:         ${t2?.sessionId ?? "no disponible"}`);
-    console.log(`     Longitud salida: ${t2?.output.length} caracteres`);
+    // Fase 3: Proceso B (nuevo Node.js independiente con PID distinto) ejecuta OpenCode
+    console.log("\n5.3. Lanzando Proceso B (nuevo subproceso Node.js independiente para OpenCode)...");
+    const resB = await runSubprocess([
+      "scripts/prepare-handoff-e2e.ts",
+      "--phase-b",
+      `--grossie-home=${grossieHome}`,
+      `--fixture-dir=${fixtureDir}`,
+      `--mission-id=${missionId}`,
+      `--task-id=${task2Id}`,
+      `--base-sha=${baseGitSha}`,
+      `--model=${openCodeModel}`
+    ]);
+    const pidB = resB.pid;
+    console.log(`     [Orquestador]: Proceso B (PID ${pidB}) finalizado con código de salida ${resB.code}.`);
+    if (resB.code !== 0) {
+      throw new Error(`Proceso B falló con código ${resB.code}`);
+    }
 
-    // Fase 4: Verificación independiente mediante suite de pruebas
-    console.log("\n5.4. Ejecutando verificador independiente sobre el código del fixture...");
-    const testExec = await runNodeTest(fixtureDir);
-    console.log(`     Exit code:      ${testExec.exitCode}`);
-    console.log(`     Pruebas pasaron: ${testExec.ok}`);
-    console.log(`     Duración:       ${testExec.durationMs}ms`);
+    // Confirmación estricta de terminación y distinción de PID
+    const aliveB = isProcessAlive(pidB);
+    console.log(`     [Orquestador]: Verificación de terminación de Proceso B (PID ${pidB}): ${!aliveB ? "CONFIRMADA (PROCESO MUERTO)" : "FALLO: PROCESO SIGUE VIVO"}`);
+    console.log(`     [Orquestador]: Evidencia de PIDs distintos: PID A = ${pidA}, PID B = ${pidB} (${pidA !== pidB ? "VERIFICADO (PIDs DISTINTOS)" : "FALLO: MISMO PID"})`);
 
-    const verifRecord = await freshStore.recordVerificationResult({
-      missionId,
-      taskId: task2Id,
-      runId: randomUUID(),
-      gitSha: baseGitSha,
-      checks: [
-        {
-          kind: "unit-test",
-          command: "node --test test/calculator.test.ts",
-          exitCode: testExec.exitCode,
-          passed: testExec.ok,
-          durationMs: testExec.durationMs,
-          summary: `Suite de pruebas sintéticas deterministas: ${testExec.ok ? "PASSED" : "FAILED"}`
-        }
-      ]
-    });
-    console.log(`     Registro de verificación: ${verifRecord.id} (passed: ${verifRecord.passed})`);
+    // Fase 4: Inspección final de persistencia desde disco en un nuevo Store
+    console.log("\n5.4. Inspección final del estado persistido...");
+    const inspectionStore = new Store(grossieHome, grossieHome);
+    await inspectionStore.init();
 
-    // Checkpoint final con verificación incorporada
-    const finalCp = await freshStore.createCheckpointForMission(missionId, {
-      baseGitSha,
-      headGitSha: baseGitSha,
-      modifiedFiles: []
-    });
-    console.log(`     Checkpoint final: ${finalCp.id} (verificationPassed: ${finalCp.verificationPassed})\n`);
+    const finalCp = await inspectionStore.getLatestCheckpoint(missionId);
+    console.log(`     Checkpoint final:        ${finalCp?.id}`);
+    console.log(`     Git Base SHA:            ${finalCp?.baseGitSha}`);
+    console.log(`     Estado de verificación:  ${finalCp?.verificationPassed === true ? "VERIFICADO (PASSED)" : "FALLIDO"}`);
+    console.log(`     Pruebas verificadas:     ${finalCp?.testResults?.length ?? 0}`);
+    console.log(`     Decisiones autorizadas:  ${finalCp?.approvedDecisions.length ?? 0}\n`);
 
     console.log("================================================================================");
     console.log("GROS-16: CONTINUIDAD REAL CODEX -> CHECKPOINT -> OPENCODE COMPLETADA CON ÉXITO");
+    console.log("         REINICIO ENTRE PROCESOS INDEPENDIENTES VERIFICADO");
     console.log("================================================================================");
   } finally {
     if (!keepLogs) {

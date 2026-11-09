@@ -18,10 +18,12 @@ export function buildContext(s: GrossieState, task: Task): string {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     const latestCp = missionCheckpoints[0];
     if (latestCp) {
-      const verifiedTests = (latestCp.testResults ?? [])
-        .filter(t => t.provenance?.trust === "verified-check" && t.exitCode === 0)
-        .map(t => `- [${t.passed ? "PASSED" : "FAILED"}] ${t.suite}${t.details ? ` (${t.details})` : ""}`)
-        .join("\n");
+      const verifiedTests = latestCp.verificationPassed === true
+        ? (latestCp.testResults ?? [])
+            .filter(t => t.provenance?.trust === "verified-check" && t.exitCode === 0 && t.passed === true)
+            .map(t => `- [PASSED] ${t.suite}${t.details ? ` (${t.details})` : ""}`)
+            .join("\n")
+        : "";
       checkpointSection = [
         `\n# Checkpoint estructurado de continuidad (ID: ${latestCp.id})`,
         `Git Base SHA: ${latestCp.baseGitSha ?? "Desconocido"} | Head SHA: ${latestCp.headGitSha ?? "Desconocido"}`,
