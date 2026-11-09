@@ -244,10 +244,32 @@ export class Store implements MemoryStore {
 
     for (const cp of state.checkpoints ?? []) {
       if (cp.verificationPassed === true) {
+        // M-3 / GROS-16: Vinculación estricta a una verificación controlada y registrada en state.verificationResults
+        const matchingVerif = (state.verificationResults ?? []).find(
+          v =>
+            v.missionId === cp.missionId &&
+            v.provenance?.sourceType === "verifier" &&
+            v.provenance?.trust === "verified-check" &&
+            v.passed === true &&
+            Array.isArray(v.checks) &&
+            v.checks.length > 0
+        );
+
         const hasVerifiedTests =
+          Boolean(matchingVerif) &&
           Array.isArray(cp.testResults) &&
           cp.testResults.length > 0 &&
-          cp.testResults.every(r => isVerifiedTestResult(r) && r.passed === true && r.exitCode === 0);
+          cp.testResults.every(
+            r =>
+              isVerifiedTestResult(r) &&
+              r.passed === true &&
+              r.exitCode === 0 &&
+              (r.verificationId === matchingVerif!.id ||
+                (state.verificationResults ?? []).some(
+                  vr => vr.id === r.verificationId && vr.passed === true && vr.missionId === cp.missionId
+                ))
+          );
+
         if (!hasVerifiedTests) {
           cp.verificationPassed = null;
         }
@@ -612,6 +634,8 @@ export class Store implements MemoryStore {
     id?: string;
     missionId: string;
     taskId?: string | null;
+    runId?: string | null;
+    gitSha?: string | null;
     checks: VerificationCheck[];
     evaluatedAt?: string;
     blockingIssues?: string[];
@@ -624,6 +648,15 @@ export class Store implements MemoryStore {
     }
     if (input.taskId !== undefined && input.taskId !== null && !isSafeIdentifier(input.taskId)) {
       throw new Error("Identificador de tarea inválido en verificación");
+    }
+    if (input.runId !== undefined && input.runId !== null && !isSafeIdentifier(input.runId)) {
+      throw new Error("Identificador de runId inválido en verificación");
+    }
+    if (input.gitSha !== undefined && input.gitSha !== null) {
+      const cleanSha = input.gitSha.trim();
+      if (!/^[0-9a-f]{7,40}$/i.test(cleanSha)) {
+        throw new Error("Git SHA inválido en verificación");
+      }
     }
     if (!Array.isArray(input.checks) || input.checks.length === 0) {
       throw new Error("Se requiere al menos un VerificationCheck ejecutado para registrar verificación");
@@ -644,8 +677,18 @@ export class Store implements MemoryStore {
 
     let recorded!: VerificationResult;
     await this.change(s => {
-      if (!s.missions.some(m => m.id === input.missionId)) {
+      const mission = s.missions.find(m => m.id === input.missionId);
+      if (!mission) {
         throw new Error(`Misión inexistente: ${input.missionId}`);
+      }
+      if (input.taskId) {
+        const task = s.tasks.find(t => t.id === input.taskId);
+        if (!task) {
+          throw new Error(`Tarea inexistente en Store: ${input.taskId}`);
+        }
+        if (task.missionId !== input.missionId) {
+          throw new Error(`La tarea ${input.taskId} no pertenece a la misión ${input.missionId}`);
+        }
       }
       const now = input.evaluatedAt || new Date().toISOString();
       const passed = input.checks.every(c => c.passed === true && c.exitCode === 0);
@@ -653,6 +696,8 @@ export class Store implements MemoryStore {
         id: input.id ?? randomUUID(),
         missionId: input.missionId,
         taskId: input.taskId ?? null,
+        runId: input.runId ?? null,
+        gitSha: input.gitSha?.trim() ?? null,
         passed,
         checks: input.checks.map(c => ({
           kind: c.kind,
@@ -790,6 +835,7 @@ export class Store implements MemoryStore {
       ...cp,
       approvedDecisions: [...authorizedDecisions],
       ...(unverifiedDecisions.length > 0 ? { unverifiedDecisions } : {}),
+      testResults: verifiedTests.results.length > 0 ? verifiedTests.results : (cp.testResults ?? []),
       verificationPassed: effectiveVerificationPassed
     };
 

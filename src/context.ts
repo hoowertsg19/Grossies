@@ -19,6 +19,7 @@ export function buildContext(s: GrossieState, task: Task): string {
     const latestCp = missionCheckpoints[0];
     if (latestCp) {
       const verifiedTests = (latestCp.testResults ?? [])
+        .filter(t => t.provenance?.trust === "verified-check" && t.exitCode === 0)
         .map(t => `- [${t.passed ? "PASSED" : "FAILED"}] ${t.suite}${t.details ? ` (${t.details})` : ""}`)
         .join("\n");
       checkpointSection = [

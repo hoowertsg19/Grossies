@@ -79,6 +79,8 @@ export interface VerificationResult {
   id: string;
   missionId: string;
   taskId: string | null;
+  runId?: string | null;
+  gitSha?: string | null;
   passed: boolean;
   checks: VerificationCheck[];
   evaluatedAt: string;

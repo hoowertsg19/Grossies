@@ -12,6 +12,7 @@
 import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
 import type { SecurityAuditLogger } from "../security/audit-logger.ts";
 import type { WorktreeLockInfo, WorktreeMetadata } from "./types.ts";
 import { isSafeIdentifier } from "../handoff.ts";
@@ -83,6 +84,111 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+/**
+ * Protección ante reutilización de PID:
+ * Comprueba si el proceso que actualmente ostenta el PID en el sistema operativo
+ * fue iniciado significativamente después de la adquisición del bloqueo.
+ */
+async function checkPidReuse(pid: number, lockAcquiredMs: number): Promise<boolean> {
+  try {
+    if (process.platform === "win32") {
+      const child = spawn(
+        "powershell",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `try { $p = Get-Process -Id ${pid} -ErrorAction Stop; [Math]::Floor([DateTimeOffset]::new($p.StartTime).ToUnixTimeMilliseconds()) } catch { 'ERR' }`
+        ],
+        { shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }
+      );
+
+      const out = await new Promise<string>(res => {
+        let stdout = "";
+        child.stdout?.on("data", b => { stdout += b.toString(); });
+        child.on("close", () => res(stdout.trim()));
+        setTimeout(() => {
+          try { child.kill(); } catch { /* ignore */ }
+          res("");
+        }, 3000);
+      });
+
+      const actualStartTimeMs = parseInt(out, 10);
+      if (!Number.isNaN(actualStartTimeMs) && actualStartTimeMs > 0) {
+        // Si el proceso vivo comenzó más de 5000ms después del lock, el PID fue reciclado
+        if (actualStartTimeMs > lockAcquiredMs + 5000) {
+          return true;
+        }
+      }
+    } else {
+      const child = spawn("ps", ["-p", String(pid), "-o", "lstart="], {
+        shell: false,
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      const out = await new Promise<string>(res => {
+        let stdout = "";
+        child.stdout?.on("data", b => { stdout += b.toString(); });
+        child.on("close", () => res(stdout.trim()));
+        setTimeout(() => {
+          try { child.kill(); } catch { /* ignore */ }
+          res("");
+        }, 2000);
+      });
+      if (out) {
+        const parsedTime = Date.parse(out);
+        if (!Number.isNaN(parsedTime) && parsedTime > lockAcquiredMs + 5000) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    // Si la verificación externa no está disponible, no asumir reutilización por defecto
+  }
+  return false;
+}
+
+/**
+ * Verifica si el propietario de un bloqueo sigue vivo y conserva el control legítimo del recurso.
+ */
+async function verifyLockOwner(lockInfo: WorktreeLockInfo): Promise<{
+  alive: boolean;
+  legitimateOwner: boolean;
+  reason?: string;
+}> {
+  const pid = lockInfo.pid;
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return { alive: false, legitimateOwner: false, reason: "PID de proceso inválido en archivo de bloqueo" };
+  }
+
+  // 1. Si coincide con el proceso actual: propietario vivo y legítimo
+  if (pid === process.pid) {
+    return { alive: true, legitimateOwner: true, reason: "Proceso actual es el propietario legítimo" };
+  }
+
+  // 2. Comprobar existencia en el sistema operativo
+  const alive = isProcessAlive(pid);
+  if (!alive) {
+    return { alive: false, legitimateOwner: false, reason: `El proceso propietario (PID ${pid}) ya no existe en el sistema` };
+  }
+
+  // 3. Protección contra reutilización de PID
+  if (lockInfo.processStartTime && Number.isFinite(lockInfo.processStartTime)) {
+    const lockAcquiredMs = Date.parse(lockInfo.acquiredAt);
+    if (!Number.isNaN(lockAcquiredMs)) {
+      const reused = await checkPidReuse(pid, lockAcquiredMs);
+      if (reused) {
+        return {
+          alive: false,
+          legitimateOwner: false,
+          reason: `Reutilización de PID detectada: el proceso original terminó y un nuevo proceso recicló el PID ${pid}`
+        };
+      }
+    }
+  }
+
+  return { alive: true, legitimateOwner: true, reason: `Proceso legítimo activo con PID ${pid}` };
+}
+
 export interface WorktreeManagerOptions {
   readonly worktreesRoot: string;
   readonly auditLogger?: SecurityAuditLogger;
@@ -92,6 +198,7 @@ export class WorktreeManager {
   readonly worktreesRoot: string;
   private readonly auditLogger?: SecurityAuditLogger;
   private readonly activeWorktrees = new Map<string, WorktreeMetadata>();
+  private readonly inMemoryAllocations = new Set<string>();
 
   constructor(options: WorktreeManagerOptions) {
     this.worktreesRoot = resolve(options.worktreesRoot);
@@ -150,29 +257,50 @@ export class WorktreeManager {
   }
 
   /**
-   * Comprueba y gestiona el archivo de bloqueo `worktree.lock.json`.
+   * Comprueba el estado del bloqueo `worktree.lock.json`.
+   * Garantías de seguridad:
+   * 1. Un proceso vivo y legítimo conserva su lock aunque supere el TTL.
+   * 2. Un bloqueo vencido no autoriza automáticamente eliminación, rollback ni reutilización.
+   * 3. La recuperación exige comprobar fehacientemente que el propietario original ya no controla el recurso.
    */
-  private async checkLock(worktreePath: string, maxLockAgeMs = 3600_000): Promise<{
+  private async checkLock(worktreePath: string, _maxLockAgeMs = 3600_000): Promise<{
     locked: boolean;
     stale: boolean;
+    activeOwnerAlive: boolean;
     lockInfo: WorktreeLockInfo | null;
+    reason?: string;
   }> {
     const lockFile = join(worktreePath, "worktree.lock.json");
     try {
       const raw = await fs.readFile(lockFile, "utf8");
       const lockInfo = JSON.parse(raw) as WorktreeLockInfo;
-      const alive = isProcessAlive(lockInfo.pid);
-      if (!alive) {
-        return { locked: true, stale: true, lockInfo };
+      if (!lockInfo || typeof lockInfo !== "object" || !lockInfo.pid) {
+        return { locked: true, stale: true, activeOwnerAlive: false, lockInfo: null, reason: "Lock file corrupto o incompleto" };
       }
-      // m-1 (GROS-15): Protección ante reutilización de PID en sistemas de larga actividad mediante TTL
-      const acquiredAtMs = Date.parse(lockInfo.acquiredAt);
-      if (!Number.isNaN(acquiredAtMs) && Date.now() - acquiredAtMs > maxLockAgeMs) {
-        return { locked: true, stale: true, lockInfo };
+
+      const ownerStatus = await verifyLockOwner(lockInfo);
+
+      // Regla de oro: Si el propietario sigue vivo y es legítimo, conserva su lock incondicionalmente
+      if (ownerStatus.alive && ownerStatus.legitimateOwner) {
+        return {
+          locked: true,
+          stale: false,
+          activeOwnerAlive: true,
+          lockInfo,
+          reason: `Worktree en uso activo por proceso legítimo (PID: ${lockInfo.pid})`
+        };
       }
-      return { locked: true, stale: false, lockInfo };
+
+      // Proceso confirmado muerto o PID reciclado
+      return {
+        locked: true,
+        stale: true,
+        activeOwnerAlive: false,
+        lockInfo,
+        reason: ownerStatus.reason || `Proceso propietario (PID ${lockInfo.pid}) inactivo`
+      };
     } catch {
-      return { locked: false, stale: false, lockInfo: null };
+      return { locked: false, stale: false, activeOwnerAlive: false, lockInfo: null };
     }
   }
 
@@ -211,16 +339,139 @@ export class WorktreeManager {
     const candidatePath = join(this.worktreesRoot, worktreeId);
     const worktreePath = await this.assertContainedPath(candidatePath);
 
-    // 4. Control de concurrencia y bloqueo existente
-    const lockStatus = await this.checkLock(worktreePath);
-    if (lockStatus.locked && !lockStatus.stale) {
+    // 4. Bloqueo de asignación para prevenir carreras de concurrencia intra e inter-proceso
+    if (this.inMemoryAllocations.has(worktreeId)) {
       throw new Error(
-        `EWORKTREE_LOCKED: El worktree ${worktreeId} ya está en uso exclusivo por la tarea ${lockStatus.lockInfo?.taskId} (PID: ${lockStatus.lockInfo?.pid})`
+        `EWORKTREE_LOCKED: El worktree ${worktreeId} ya está en proceso de asignación concurrente`
       );
     }
+    this.inMemoryAllocations.add(worktreeId);
 
-    if (lockStatus.locked && lockStatus.stale) {
-      // Recuperar bloqueo obsoleto de proceso anterior
+    const allocLockPath = join(this.worktreesRoot, `${worktreeId}.alloc.lock`);
+    let acquiredAllocLock = false;
+    try {
+      await fs.writeFile(
+        allocLockPath,
+        JSON.stringify({ pid: process.pid, runId: params.runId, time: Date.now() }),
+        { flag: "wx", encoding: "utf8" }
+      );
+      acquiredAllocLock = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+        const allocRaw = await fs.readFile(allocLockPath, "utf8").catch(() => null);
+        let allocPid: number | null = null;
+        let allocRunId: string | null = null;
+        if (allocRaw) {
+          try {
+            const parsed = JSON.parse(allocRaw);
+            allocPid = parsed.pid;
+            allocRunId = parsed.runId;
+          } catch { /* ignore */ }
+        }
+        if (allocPid && isProcessAlive(allocPid) && allocRunId !== params.runId) {
+          throw new Error(
+            `EWORKTREE_LOCKED: El worktree ${worktreeId} está siendo asignado concurrentemente por otra tarea (PID: ${allocPid})`
+          );
+        }
+        // Proceso asignador muerto: limpiar alloc lock obsoleto y reintentar
+        await fs.rm(allocLockPath, { force: true }).catch(() => {});
+        try {
+          await fs.writeFile(
+            allocLockPath,
+            JSON.stringify({ pid: process.pid, runId: params.runId, time: Date.now() }),
+            { flag: "wx", encoding: "utf8" }
+          );
+          acquiredAllocLock = true;
+        } catch {
+          throw new Error(
+            `EWORKTREE_LOCKED: Conflicto de concurrencia al asignar ${worktreeId}`
+          );
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    try {
+      // 5. Control de concurrencia y verificación de bloqueo existente
+      const lockStatus = await this.checkLock(worktreePath);
+      if (lockStatus.locked && !lockStatus.stale) {
+        throw new Error(
+          `EWORKTREE_LOCKED: El worktree ${worktreeId} ya está en uso exclusivo por la tarea ${lockStatus.lockInfo?.taskId} (PID: ${lockStatus.lockInfo?.pid})`
+        );
+      }
+
+      if (lockStatus.locked && lockStatus.stale) {
+        // BARRERA DE SEGURIDAD: Verificar propiedad de Grossie antes de cualquier manipulación o rollback
+        const ownerCheck = await this.verifyOwnership(worktreePath, worktreeId);
+        if (!ownerCheck.valid) {
+          throw new Error(
+            `EWORKTREE_SECURITY: Rechazado por seguridad al intentar recuperar worktree obsoleto: ${ownerCheck.reason} (${worktreePath})`
+          );
+        }
+
+        if (this.auditLogger) {
+          void this.auditLogger.logEvent({
+            missionId: params.missionId,
+            taskId: params.taskId,
+            runId: params.runId,
+            providerId: "system",
+            action: "git.worktree",
+            policyApplied: "RECOVER_STALE_WORKTREE_LOCK",
+            decision: "ALLOW",
+            reason: `Recuperación de bloqueo obsoleto en ${worktreeId} (${lockStatus.reason}). Liberando worktree anterior.`,
+            details: { staleLock: lockStatus.lockInfo, previousReason: lockStatus.reason }
+          });
+        }
+        await this.rollbackWorktree(worktreeId, { repoRoot, remove: true, reason: "Limpieza de bloqueo obsoleto confirmado" });
+      }
+
+      // 6. Crear el worktree con branch dedicado
+      const branchName = `grossie/${worktreeId}-${params.runId.slice(0, 8)}`;
+      // Eliminar rama previa si existió de una corrida abortada
+      await runGitCommand(["branch", "-D", branchName], repoRoot);
+
+      const addRes = await runGitCommand(
+        ["worktree", "add", "-b", branchName, worktreePath, validatedBaseSha],
+        repoRoot
+      );
+      if (!addRes.ok) {
+        throw new Error(`Fallo al crear Git worktree: ${addRes.stderr || addRes.stdout}`);
+      }
+
+      // 7. Escribir marcador de propiedad y metadatos
+      const metadata: WorktreeMetadata = {
+        worktreeId,
+        projectId: params.projectId ?? "grossie",
+        missionId: params.missionId,
+        taskId: params.taskId,
+        runId: params.runId,
+        repoRoot,
+        worktreePath,
+        branchName,
+        baseSha: validatedBaseSha,
+        createdAt: new Date().toISOString(),
+        lockedByPid: process.pid
+      };
+
+      const markerFile = join(worktreePath, ".grossie-worktree.json");
+      await fs.writeFile(markerFile, JSON.stringify(metadata, null, 2), "utf8");
+
+      // 8. Escribir lock file enriquecido con timestamp de proceso para prevención de PID reuse
+      const lockInfo: WorktreeLockInfo = {
+        worktreeId,
+        missionId: params.missionId,
+        taskId: params.taskId,
+        runId: params.runId,
+        pid: process.pid,
+        acquiredAt: metadata.createdAt,
+        processStartTime: Date.now() - Math.floor(process.uptime() * 1000),
+        ownerToken: randomUUID()
+      };
+      await fs.writeFile(join(worktreePath, "worktree.lock.json"), JSON.stringify(lockInfo, null, 2), "utf8");
+
+      this.activeWorktrees.set(worktreeId, metadata);
+
       if (this.auditLogger) {
         void this.auditLogger.logEvent({
           missionId: params.missionId,
@@ -228,74 +479,20 @@ export class WorktreeManager {
           runId: params.runId,
           providerId: "system",
           action: "git.worktree",
-          policyApplied: "RECOVER_STALE_WORKTREE_LOCK",
+          policyApplied: "WORKTREE_ALLOCATION",
           decision: "ALLOW",
-          reason: `Bloqueo obsoleto detectado en ${worktreeId} (PID muerto: ${lockStatus.lockInfo?.pid}). Liberando worktree anterior.`,
-          details: { staleLock: lockStatus.lockInfo }
+          reason: `Worktree asignado exclusivamente en ${worktreePath} desde commit ${validatedBaseSha.slice(0, 8)}`,
+          details: { metadata }
         });
       }
-      await this.rollbackWorktree(worktreeId, { repoRoot, remove: true, reason: "Limpieza de bloqueo obsoleto" });
+
+      return metadata;
+    } finally {
+      this.inMemoryAllocations.delete(worktreeId);
+      if (acquiredAllocLock) {
+        await fs.rm(allocLockPath, { force: true }).catch(() => {});
+      }
     }
-
-    // 5. Crear el worktree con branch dedicado
-    const branchName = `grossie/${worktreeId}-${params.runId.slice(0, 8)}`;
-    // Eliminar rama previa si existió de una corrida abortada
-    await runGitCommand(["branch", "-D", branchName], repoRoot);
-
-    const addRes = await runGitCommand(
-      ["worktree", "add", "-b", branchName, worktreePath, validatedBaseSha],
-      repoRoot
-    );
-    if (!addRes.ok) {
-      throw new Error(`Fallo al crear Git worktree: ${addRes.stderr || addRes.stdout}`);
-    }
-
-    // 6. Escribir marcador de propiedad y metadatos
-    const metadata: WorktreeMetadata = {
-      worktreeId,
-      projectId: params.projectId ?? "grossie",
-      missionId: params.missionId,
-      taskId: params.taskId,
-      runId: params.runId,
-      repoRoot,
-      worktreePath,
-      branchName,
-      baseSha: validatedBaseSha,
-      createdAt: new Date().toISOString(),
-      lockedByPid: process.pid
-    };
-
-    const markerFile = join(worktreePath, ".grossie-worktree.json");
-    await fs.writeFile(markerFile, JSON.stringify(metadata, null, 2), "utf8");
-
-    // 7. Escribir lock file
-    const lockInfo: WorktreeLockInfo = {
-      worktreeId,
-      missionId: params.missionId,
-      taskId: params.taskId,
-      runId: params.runId,
-      pid: process.pid,
-      acquiredAt: metadata.createdAt
-    };
-    await fs.writeFile(join(worktreePath, "worktree.lock.json"), JSON.stringify(lockInfo, null, 2), "utf8");
-
-    this.activeWorktrees.set(worktreeId, metadata);
-
-    if (this.auditLogger) {
-      void this.auditLogger.logEvent({
-        missionId: params.missionId,
-        taskId: params.taskId,
-        runId: params.runId,
-        providerId: "system",
-        action: "git.worktree",
-        policyApplied: "WORKTREE_ALLOCATION",
-        decision: "ALLOW",
-        reason: `Worktree asignado exclusivamente en ${worktreePath} desde commit ${validatedBaseSha.slice(0, 8)}`,
-        details: { metadata }
-      });
-    }
-
-    return metadata;
   }
 
   /**
@@ -348,6 +545,9 @@ export class WorktreeManager {
       // Eliminar directorio residual si aún existe
       try {
         await fs.rm(worktreePath, { recursive: true, force: true });
+      } catch { /* ignore */ }
+      try {
+        await fs.rm(join(this.worktreesRoot, `${worktreeId}.alloc.lock`), { force: true });
       } catch { /* ignore */ }
     }
 

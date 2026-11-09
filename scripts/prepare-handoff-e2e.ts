@@ -289,6 +289,8 @@ async function main(): Promise<void> {
     const verifRecord = await freshStore.recordVerificationResult({
       missionId,
       taskId: task2Id,
+      runId: randomUUID(),
+      gitSha: baseGitSha,
       checks: [
         {
           kind: "unit-test",

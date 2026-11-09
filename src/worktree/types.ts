@@ -29,6 +29,8 @@ export interface WorktreeLockInfo {
   readonly pid: number;
   readonly acquiredAt: string;
   readonly expiresAt?: string;
+  readonly processStartTime?: number;
+  readonly ownerToken?: string;
 }
 
 export type DiffChangeType = "added" | "modified" | "deleted" | "untracked";
