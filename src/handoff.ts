@@ -135,7 +135,14 @@ export function isDisallowedHumanIdentity(
   if (/[\r\n\0\t]/.test(trimmed)) return true;
   const lower = trimmed.toLowerCase();
   if (RESERVED_NON_HUMAN_IDS.has(lower)) return true;
-  if (lower.startsWith("grossie-") || lower.startsWith("agent-") || lower.startsWith("bot-")) {
+  if (
+    lower.startsWith("grossie-") ||
+    lower.startsWith("agent-") ||
+    lower.startsWith("bot-") ||
+    lower.startsWith("llm-") ||
+    lower.startsWith("model-") ||
+    lower.startsWith("ai-")
+  ) {
     return true;
   }
   if (extraAgentIds) {

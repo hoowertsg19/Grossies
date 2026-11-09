@@ -38,13 +38,15 @@ const MISSION_OBJECTIVE = "Lee el README.md del fixture y resume su contenido en
 async function main(): Promise<void> {
   const isExecuteMode = process.argv.includes("--execute");
   const useAlternativeModel = process.argv.includes("--alternative");
+  const keepLogs = process.argv.includes("--keep-logs");
   const selectedModel = useAlternativeModel ? OPENCODE_FREE_ALTERNATIVE_MODEL : OPENCODE_FREE_TARGET_MODEL;
 
   console.log("================================================================================");
-  console.log("GROSSIE — GROS-14: Preparación y Validación E2E de OpenCodeAdapter");
+  console.log("GROSSIE — GROS-14 / GROS-20: Preparación y Validación E2E de OpenCodeAdapter");
   console.log("================================================================================");
   console.log(`Modo de ejecución: ${isExecuteMode ? "EN VIVO (--execute)" : "PREPARACIÓN / DRY-RUN (sin consumo de cuota)"}`);
   console.log(`Modelo objetivo:   ${selectedModel}${useAlternativeModel ? " [alternativo]" : " [objetivo principal]"}`);
+  console.log(`Preservar logs:    ${keepLogs ? "SÍ (--keep-logs activado)" : "NO (limpieza automática)"}`);
   console.log("--------------------------------------------------------------------------------\n");
 
   // 1. Verificar resolución del binario de OpenCode
@@ -159,7 +161,11 @@ async function main(): Promise<void> {
 
     // Limpieza de directorios temporales de preparación
     await rm(fixtureDir, { recursive: true, force: true });
-    await rm(grossieHome, { recursive: true, force: true });
+    if (keepLogs) {
+      console.log(`[GROS-20] Logs de preparación y pista de auditoría preservados en: ${grossieHome}`);
+    } else {
+      await rm(grossieHome, { recursive: true, force: true });
+    }
     return;
   }
 
@@ -200,7 +206,11 @@ async function main(): Promise<void> {
     process.exitCode = 1;
   } finally {
     await rm(fixtureDir, { recursive: true, force: true });
-    await rm(grossieHome, { recursive: true, force: true });
+    if (keepLogs) {
+      console.log(`[GROS-20] Logs de ejecución y pista de auditoría preservados en: ${grossieHome}`);
+    } else {
+      await rm(grossieHome, { recursive: true, force: true });
+    }
   }
 }
 

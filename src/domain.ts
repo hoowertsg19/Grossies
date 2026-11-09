@@ -41,6 +41,8 @@ export interface Task {
   error: string | null;
   createdAt: string;
   finishedAt: string | null;
+  permissions?: readonly import("./contracts/common.ts").PermissionScope[];
+  requireNoShell?: boolean;
 }
 export interface EventLog {
   id: string;

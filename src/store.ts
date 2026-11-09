@@ -33,6 +33,11 @@ import {
 } from "./handoff.ts";
 import { redactDeep, redactSecrets } from "./adapters/redaction.ts";
 import { validateProjectWorkspace } from "./adapters/process-utils.ts";
+import {
+  SecurityAuditLogger,
+  type AuditTrailVerification,
+  type SecurityAuditRecord
+} from "./security/index.ts";
 
 const VALID_TASK_STATUSES = new Set([
   "pending",
@@ -184,12 +189,14 @@ export class Store implements MemoryStore {
   private data: GrossieState | null = null;
   private queue: Promise<unknown> = Promise.resolve();
   private checkpointsDir: string;
+  public readonly securityAudit: SecurityAuditLogger;
 
   constructor(home: string, workspace: string) {
     this.home = resolve(home);
     this.workspace = resolve(workspace);
     this.file = join(this.home, "state.json");
     this.checkpointsDir = join(this.home, "checkpoints");
+    this.securityAudit = new SecurityAuditLogger({ storageDir: join(this.home, "logs") });
   }
 
   private createDefaultState(): GrossieState {
@@ -251,6 +258,7 @@ export class Store implements MemoryStore {
   async init(): Promise<void> {
     await fs.mkdir(this.home, { recursive: true });
     await fs.mkdir(this.checkpointsDir, { recursive: true });
+    await this.securityAudit.init();
 
     try {
       const raw = await fs.readFile(this.file, "utf8");
@@ -524,6 +532,21 @@ export class Store implements MemoryStore {
       s.approvals.push(created);
       this.event(s, "approval.requested", `Aprobación solicitada (${params.action}) para tarea: ${task.title}`, task.id);
     });
+    await this.securityAudit.logEvent({
+      missionId: params.missionId,
+      taskId: params.taskId,
+      providerId: "system",
+      action: params.action === "memory-promotion" ? "memory.promote" : "workspace.write",
+      policyApplied: "HUMAN_APPROVAL_GATE",
+      decision: "REQUIRES_APPROVAL",
+      reason: `Aprobación solicitada (${params.action}) para tarea: ${params.taskId}`,
+      details: {
+        approvalId: created.id,
+        agentId: params.agentId,
+        action: params.action,
+        summary: created.summary
+      }
+    });
     return created;
   }
 
@@ -564,6 +587,21 @@ export class Store implements MemoryStore {
         `Aprobación ${req.status} por ${req.resolvedBy} (${req.action})`,
         req.taskId
       );
+    });
+    await this.securityAudit.logEvent({
+      missionId: updated.missionId,
+      taskId: updated.taskId,
+      providerId: "system",
+      action: updated.action === "memory-promotion" ? "memory.promote" : "workspace.write",
+      policyApplied: "HUMAN_APPROVAL_GATE",
+      decision: decision.approved ? "ALLOW" : "DENY",
+      reason: `Aprobación ${updated.status} por ${updated.resolvedBy} (${updated.action})`,
+      details: {
+        approvalId: updated.id,
+        resolvedBy: updated.resolvedBy,
+        approved: decision.approved,
+        reason: updated.reason
+      }
     });
     return updated;
   }
@@ -642,6 +680,21 @@ export class Store implements MemoryStore {
         "verification.recorded",
         `Verificación registrada para misión ${input.missionId}: ${passed ? "PASSED" : "FAILED"}`
       );
+    });
+    await this.securityAudit.logEvent({
+      missionId: recorded.missionId,
+      taskId: recorded.taskId ?? "task-none",
+      providerId: "system",
+      action: "command.execute",
+      policyApplied: "VERIFICATION_PROVENANCE_GATE",
+      decision: recorded.passed ? "ALLOW" : "DENY",
+      reason: `Verificación registrada para misión ${recorded.missionId}: ${recorded.passed ? "PASSED" : "FAILED"}`,
+      details: {
+        verificationId: recorded.id,
+        passed: recorded.passed,
+        checksCount: recorded.checks.length,
+        checks: recorded.checks
+      }
     });
     return recorded;
   }
@@ -937,6 +990,22 @@ export class Store implements MemoryStore {
       );
     });
 
+    await this.securityAudit.logEvent({
+      missionId: createdEntry.missionId || "mission-none",
+      taskId: createdEntry.taskId || "task-none",
+      providerId: "system",
+      action: "memory.promote",
+      policyApplied: "MEMORY_PROMOTION_GATE",
+      decision: "ALLOW",
+      reason: `Hallazgo promovido con aprobación verificada (${createdEntry.approvalId} por ${approver})`,
+      details: {
+        memoryEntryId: createdEntry.id,
+        approvalId: createdEntry.approvalId,
+        approvedBy: approver,
+        category: createdEntry.category
+      }
+    });
+
     return markStoreAuthorizedMemory(structuredClone(createdEntry));
   }
 
@@ -1127,6 +1196,14 @@ export class Store implements MemoryStore {
     const authorizedCp = this.sanitizeAndAuthorizeCheckpoint(cp);
     await this.saveCheckpoint(authorizedCp);
     return authorizedCp;
+  }
+
+  async verifySecurityAuditIntegrity(): Promise<AuditTrailVerification> {
+    return this.securityAudit.verifyIntegrity();
+  }
+
+  async getSecurityAuditRecords(filter?: { missionId?: string; taskId?: string }): Promise<SecurityAuditRecord[]> {
+    return this.securityAudit.getRecords(filter);
   }
 }
 

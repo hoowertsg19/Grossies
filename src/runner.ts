@@ -7,6 +7,7 @@ import { canStart } from "./planner.ts";
 import type { ProviderAdapter } from "./contracts/provider.ts";
 import { CodexAdapter } from "./adapters/codex.ts";
 import { OpenCodeAdapter } from "./adapters/opencode.ts";
+import { PolicyEngine } from "./security/index.ts";
 
 interface LiveRunEntry {
   runId: string;
@@ -62,6 +63,7 @@ async function executeWithEngine(
   let workspace = "";
   let projectId = "";
   let requestedModel: string | null = null;
+  let policyBlocked = false;
 
   try {
     await store.change(s => {
@@ -83,14 +85,66 @@ async function executeWithEngine(
       projectId = project.id;
       workspace = project.workspace;
       requestedModel = agent?.preferredModel ?? null;
+
+      // GROS-20: Evaluación preventiva mediante motor de políticas de seguridad
+      const taskPermissions = found.permissions ?? ["read-only"];
+      const requireNoShell = Boolean(found.requireNoShell);
+      const policyCheck = PolicyEngine.evaluateTaskExecution({
+        taskId: found.id,
+        missionId: found.missionId,
+        providerId: engine,
+        permissions: taskPermissions,
+        workspace: project.workspace,
+        requireNoShell,
+        approvalStatus: "not-required"
+      });
+
+      if (policyCheck.decision !== "ALLOW") {
+        policyBlocked = true;
+        found.status = "failed";
+        found.error = policyCheck.reason;
+        found.finishedAt = new Date().toISOString();
+        store.event(s, "task.failed", `Política de seguridad (${policyCheck.decision}): ${policyCheck.reason}`, found.id);
+        void store.securityAudit.logEvent({
+          missionId: found.missionId,
+          taskId: found.id,
+          runId,
+          providerId: engine,
+          requestedModel: requestedModel ?? null,
+          action: policyCheck.action,
+          policyApplied: policyCheck.policyName,
+          decision: policyCheck.decision,
+          reason: policyCheck.reason,
+          details: policyCheck.details
+        });
+        return;
+      }
+
       prompt = buildContext(s, found);
       found.status = "running";
       found.error = null;
       store.event(s, "task.started", `${providerLabel} inició análisis en solo lectura: ${found.title}`, found.id);
+      void store.securityAudit.logEvent({
+        missionId: found.missionId,
+        taskId: found.id,
+        runId,
+        providerId: engine,
+        requestedModel: requestedModel ?? null,
+        action: policyCheck.action,
+        policyApplied: policyCheck.policyName,
+        decision: "ALLOW",
+        reason: policyCheck.reason,
+        details: { workspace: project.workspace, permissions: taskPermissions }
+      });
     });
   } catch (err) {
     liveRuns.delete(taskId);
     throw err;
+  }
+
+  if (policyBlocked) {
+    liveRuns.delete(taskId);
+    return;
   }
 
   let finalOutput = "";
@@ -125,6 +179,18 @@ async function executeWithEngine(
         await store.change(s => {
           store.event(s, "task.progress", ev.message, task.id);
         });
+        void store.securityAudit.logEvent({
+          missionId: task.missionId,
+          taskId: task.id,
+          runId,
+          providerId: engine,
+          requestedModel,
+          action: "workspace.read",
+          policyApplied: "PERMIT_READONLY_TOOL",
+          decision: "ALLOW",
+          reason: `Herramienta invocada: ${ev.message}`,
+          details: { message: ev.message }
+        });
       } else if (ev.kind === "run.completed") {
         finalStatus = "completed";
         finalError = null;
@@ -154,6 +220,19 @@ async function executeWithEngine(
         ? "task.cancelled"
         : "task.failed";
     store.event(s, eventKind, `${current.title}: ${current.status}${modelNote}`, current.id);
+  });
+
+  void store.securityAudit.logEvent({
+    missionId: task.missionId,
+    taskId: task.id,
+    runId,
+    providerId: engine,
+    requestedModel,
+    action: "workspace.read",
+    policyApplied: "TASK_LIFECYCLE",
+    decision: finalStatus === "completed" ? "ALLOW" : "DENY",
+    reason: `Tarea finalizada con estado ${finalStatus}${finalError ? `: ${finalError}` : ""}`,
+    details: { finalStatus, effectiveModel, finalError }
   });
 }
 

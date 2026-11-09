@@ -10,6 +10,8 @@ import { CodexAdapter } from "./adapters/codex.ts";
 import { OpenCodeAdapter } from "./adapters/opencode.ts";
 import { validateProjectWorkspace } from "./adapters/process-utils.ts";
 import { isSafeIdentifier } from "./handoff.ts";
+import { AuthBoundary } from "./security/index.ts";
+import type { MemoryCategory } from "./contracts/index.ts";
 
 const here = fileURLToPath(new URL("..", import.meta.url));
 const root = resolve(here);
@@ -83,6 +85,18 @@ const server = createServer(async (req, res) => {
         },
         google: { installed: "no_integrado", quota: null, quotaSource: "unavailable" }
       });
+    }
+    if (req.method === "GET" && pathname === "/api/security/audit") {
+      const authResult = AuthBoundary.authenticateRequest(req);
+      if (!authResult.authenticated) {
+        return send(res, authResult.statusCode, {
+          error: authResult.reason || "Acceso denegado: se requiere autenticación de operador humano",
+          status: "unauthorized"
+        });
+      }
+      const records = await store.getSecurityAuditRecords();
+      const verification = await store.verifySecurityAuditIntegrity();
+      return send(res, 200, { verification, recordsCount: records.length, records });
     }
     if (req.method === "POST" && pathname === "/api/projects") {
       const data = await body(req);
@@ -207,6 +221,26 @@ const server = createServer(async (req, res) => {
       });
       return send(res, 200, { ok: true });
     }
+    const resolveApprovalPath = route(pathname, /^\/api\/approvals\/([^/]+)\/resolve$/);
+    if (req.method === "POST" && resolveApprovalPath) {
+      const approvalId = requireSafeParam(resolveApprovalPath[1]);
+      const authResult = AuthBoundary.authenticateRequest(req);
+      if (!authResult.authenticated) {
+        return send(res, authResult.statusCode, {
+          error: authResult.reason || "Acceso denegado: se requiere autenticación de operador humano",
+          status: "unauthorized"
+        });
+      }
+      const data = await body(req);
+      const approved = Boolean(data.approved);
+      const reason = typeof data.reason === "string" ? data.reason : undefined;
+      const resolved = await store.resolveApproval(approvalId, {
+        approved,
+        resolvedBy: authResult.identity!,
+        reason
+      });
+      return send(res, 200, resolved);
+    }
     const promotePath = route(pathname, /^\/api\/tasks\/([^/]+)\/promote-memory$/);
     if (req.method === "POST" && promotePath) {
       const data = await body(req);
@@ -226,13 +260,37 @@ const server = createServer(async (req, res) => {
         action: "memory-promotion",
         summary: typeof data.summary === "string" && data.summary.trim() ? data.summary.trim() : task.title
       });
-      // Política de fallo seguro (M-3 / dependencia GROS-20): no simular identidad humana ni auto-aprobar en HTTP.
-      return send(res, 403, {
-        ok: false,
-        status: "pending",
-        approvalId: pendingApproval.id,
-        error: "Promoción bloqueada por política de fallo seguro: se requiere autenticación y aprobación humana verificable (dependencia GROS-20). La solicitud quedó en estado pending."
-      });
+
+      // GROS-20: Autenticación del operador y frontera de autorización
+      const authResult = AuthBoundary.authenticateRequest(req);
+      if (!authResult.authenticated) {
+        // Política de fallo seguro (M-3 / dependencia GROS-20): no simular identidad humana ni auto-aprobar en HTTP sin autenticación.
+        return send(res, 403, {
+          ok: false,
+          status: "pending",
+          approvalId: pendingApproval.id,
+          error: "Promoción bloqueada por política de fallo seguro: se requiere autenticación y aprobación humana verificable (dependencia GROS-20). La solicitud quedó en estado pending."
+        });
+      }
+
+      // Si el operador está autenticado, comprobar si existe una ApprovalRequest aprobada
+      const currentSnap = store.snapshot();
+      const approvedReq = (currentSnap.approvals ?? []).find(
+        a => a.taskId === taskId && a.action === "memory-promotion" && a.status === "approved"
+      );
+      if (!approvedReq) {
+        return send(res, 403, {
+          ok: false,
+          status: "pending",
+          approvalId: pendingApproval.id,
+          error: "La solicitud de aprobación para promoción aún no ha sido aprobada. Resuélvala primero vía POST /api/approvals/:id/resolve."
+        });
+      }
+
+      const category = (typeof data.category === "string" ? data.category : "architecture-decision") as MemoryCategory;
+      const summary = typeof data.summary === "string" && data.summary.trim() ? data.summary.trim() : undefined;
+      const promoted = await store.promoteTaskFinding(taskId, approvedReq.resolvedBy!, category, summary, approvedReq.id);
+      return send(res, 201, { ok: true, memoryEntry: promoted });
     }
     const retryPath = route(pathname, /^\/api\/tasks\/([^/]+)\/retry$/);
     if (req.method === "POST" && retryPath) {
