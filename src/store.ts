@@ -603,6 +603,23 @@ export class Store implements MemoryStore {
       req.resolvedBy = decision.resolvedBy.trim();
       req.reason = decision.reason ? redactSecrets(decision.reason.trim()).slice(0, 500) : null;
       updated = structuredClone(req);
+
+      // Actualizar estado de la tarea vinculada si estaba esperando aprobación
+      const linkedTask = s.tasks.find(t => t.id === req.taskId);
+      if (linkedTask) {
+        if (decision.approved) {
+          if (linkedTask.status === "awaiting-approval") {
+            linkedTask.status = "pending";
+          }
+        } else {
+          if (linkedTask.status === "awaiting-approval") {
+            linkedTask.status = "failed";
+            linkedTask.error = `Aprobación rechazada por el operador (${decision.resolvedBy.trim()})`;
+            linkedTask.finishedAt = new Date().toISOString();
+          }
+        }
+      }
+
       this.event(
         s,
         decision.approved ? "approval.approved" : "approval.rejected",

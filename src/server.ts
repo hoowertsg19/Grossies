@@ -8,6 +8,8 @@ import { planMission, canStart } from "./planner.ts";
 import { cancelTask, executeTask, isRunning } from "./runner.ts";
 import { CodexAdapter } from "./adapters/codex.ts";
 import { OpenCodeAdapter } from "./adapters/opencode.ts";
+import { ProviderRegistry } from "./providers/provider-registry.ts";
+import type { OperatorPreferences } from "./router/senior-router.ts";
 import { validateProjectWorkspace } from "./adapters/process-utils.ts";
 import { isSafeIdentifier } from "./handoff.ts";
 import { AuthBoundary } from "./security/index.ts";
@@ -21,6 +23,11 @@ const home = resolve(process.env.GROSSIE_HOME || join(root, ".grossie"));
 const store = new Store(home, root);
 const codexAdapter = new CodexAdapter({ logDir: join(home, "logs") });
 const openCodeAdapter = new OpenCodeAdapter({ logDir: join(home, "logs") });
+const providerRegistry = new ProviderRegistry({
+  codexAdapter,
+  openCodeAdapter,
+  store
+});
 const launchInProgress = new Set<string>();
 await store.init();
 
@@ -58,32 +65,33 @@ const server = createServer(async (req, res) => {
     if (origin && origin !== `http://${hostname}:${port}` && origin !== `http://localhost:${port}`) return send(res, 403, { error: "Origen no autorizado" });
     if (req.method === "GET" && pathname === "/api/state") return send(res, 200, store.snapshot());
     if (req.method === "GET" && pathname === "/api/providers") {
-      const [codexHealth, codexQuota, openCodeHealth, openCodeQuota] = await Promise.all([
-        codexAdapter.health(),
-        codexAdapter.quota(),
-        openCodeAdapter.health(),
-        openCodeAdapter.quota()
-      ]);
+      const statuses = await providerRegistry.getAllStatuses();
       return send(res, 200, {
         codex: {
-          installed: codexHealth.installed ? (codexHealth.version || "instalado") : "no_detectado",
-          installedBool: codexHealth.installed,
-          cliState: codexHealth.cliState ?? null,
-          authenticated: codexHealth.authenticated,
-          message: codexHealth.message,
-          quota: codexQuota.remaining,
-          quotaSource: codexQuota.confidence === "unknown" ? "unavailable" : (codexQuota.source || "unknown")
+          ...statuses.codex,
+          installed: statuses.codex.installed ? (statuses.codex.version || "instalado") : "no_detectado",
+          installedBool: statuses.codex.installed,
+          quota: statuses.codex.quota.remaining,
+          quotaSource: statuses.codex.quota.confidence === "unknown" ? "unavailable" : (statuses.codex.quota.source || "unknown"),
+          quotaDisplayText: statuses.codex.quota.displayText
         },
         opencode: {
-          installed: openCodeHealth.installed ? (openCodeHealth.version || "instalado") : "no_detectado",
-          installedBool: openCodeHealth.installed,
-          cliState: openCodeHealth.cliState ?? null,
-          authenticated: openCodeHealth.authenticated,
-          message: openCodeHealth.message,
-          quota: openCodeQuota.remaining,
-          quotaSource: openCodeQuota.confidence === "unknown" ? "unavailable" : (openCodeQuota.source || "unknown")
+          ...statuses.opencode,
+          installed: statuses.opencode.installed ? (statuses.opencode.version || "instalado") : "no_detectado",
+          installedBool: statuses.opencode.installed,
+          quota: statuses.opencode.quota.remaining,
+          quotaSource: statuses.opencode.quota.confidence === "unknown" ? "unavailable" : (statuses.opencode.quota.source || "unknown"),
+          quotaDisplayText: statuses.opencode.quota.displayText
         },
-        google: { installed: "no_integrado", quota: null, quotaSource: "unavailable" }
+        google: {
+          ...statuses["google-gemini"],
+          installed: "no_integrado",
+          quota: null,
+          quotaSource: "unavailable",
+          quotaDisplayText: "N/D"
+        },
+        manual: statuses.manual,
+        unified: statuses
       });
     }
     if (req.method === "GET" && pathname === "/api/security/audit") {
@@ -131,12 +139,50 @@ const server = createServer(async (req, res) => {
       if (objective.length < 12 || objective.length > 2000) throw new Error("Objetivo: entre 12 y 2000 caracteres");
       if (!store.snapshot().projects.some(p => p.id === projectId)) throw new Error("Proyecto inexistente");
       const id = randomUUID();
+      const preferences = (data.preferences && typeof data.preferences === "object") ? data.preferences as OperatorPreferences : undefined;
+      const statuses = await providerRegistry.getAllStatuses();
+      const latestCp = await store.getLatestCheckpoint(id).catch(() => null);
+      const planned = planMission(id, objective, {
+        preferences,
+        providerStatuses: statuses,
+        checkpoint: latestCp,
+        enableOpenCodeExecution: Boolean(preferences?.enableOpenCodeExecution || preferences?.preferredProvider === "opencode" || preferences?.routingStrategy === "prefer-opencode")
+      });
       await store.change(s => {
         s.missions.unshift({ id, projectId, objective, createdAt: new Date().toISOString() });
-        s.tasks.push(...planMission(id, objective));
+        s.tasks.push(...planned);
+        s.approvals = s.approvals || [];
+        for (const t of planned) {
+          if (t.routingDecision?.requiresApproval) {
+            s.approvals.push({
+              id: randomUUID(),
+              taskId: t.id,
+              missionId: id,
+              agentId: t.agentId,
+              action: t.riskTier === "critical" ? "external-command" : "workspace-write",
+              status: "pending",
+              summary: `Autorización requerida para tarea de riesgo ${(t.riskTier || "critical").toUpperCase()}: ${t.title}`,
+              requestedAt: new Date().toISOString(),
+              resolvedAt: null,
+              resolvedBy: null,
+              reason: t.routingDecision?.fallbackReason || t.selectionReason || null
+            });
+          }
+        }
         store.event(s, "mission.created", `Misión planificada: ${objective.slice(0, 90)}`);
       });
-      return send(res, 201, { id });
+      return send(res, 201, { id, tasksCount: planned.length });
+    }
+    const verifPath = route(pathname, /^\/api\/missions\/([^/]+)\/verification$/);
+    if (req.method === "GET" && verifPath) {
+      const missionId = requireSafeParam(verifPath[1]);
+      const s = store.snapshot();
+      const results = (s.verificationResults ?? []).filter(v => v.missionId === missionId);
+      if (results.length === 0) {
+        return send(res, 404, { error: "No hay resultados de verificación para esta misión" });
+      }
+      const latest = results[results.length - 1];
+      return send(res, 200, { latest, all: results });
     }
     const checkpointPath = route(pathname, /^\/api\/missions\/([^/]+)\/checkpoint$/);
     if (req.method === "GET" && checkpointPath) {
@@ -176,8 +222,16 @@ const server = createServer(async (req, res) => {
       const taskId = requireSafeParam(runPath[1]);
       const s = store.snapshot();
       const task = s.tasks.find(t => t.id === taskId);
+      if (!task) {
+        throw new Error("Tarea inexistente");
+      }
       if (
-        !task ||
+        task.status === "awaiting-approval" ||
+        (task.routingDecision?.requiresApproval && !((s.approvals ?? []).some(a => a.taskId === taskId && a.status === "approved")))
+      ) {
+        throw new Error("La tarea requiere aprobación humana explícita del operador antes de ejecutarse");
+      }
+      if (
         (task.engine !== "codex" && task.engine !== "opencode") ||
         !canStart(task, s.tasks) ||
         isRunning(taskId) ||
@@ -202,8 +256,21 @@ const server = createServer(async (req, res) => {
       await body(req);
       const taskId = requireSafeParam(cancelPath[1]);
       const cancelled = await cancelTask(taskId, "Cancelado por el usuario desde API");
-      if (!cancelled) throw new Error("La tarea no está en ejecución");
-      return send(res, 200, { ok: true });
+      if (!cancelled) {
+        let updated = false;
+        await store.change(s => {
+          const t = s.tasks.find(t => t.id === taskId);
+          if (t && (t.status === "running" || t.status === "awaiting-approval")) {
+            t.status = "interrupted";
+            t.error = "Cancelado por el usuario";
+            t.finishedAt = new Date().toISOString();
+            store.event(s, "task.cancelled", `Tarea cancelada: ${t.title}`, t.id);
+            updated = true;
+          }
+        });
+        if (!updated) throw new Error("La tarea no está en ejecución");
+      }
+      return send(res, 200, { ok: true, taskId });
     }
     const manualPath = route(pathname, /^\/api\/tasks\/([^/]+)\/complete-manual$/);
     if (req.method === "POST" && manualPath) {
@@ -296,12 +363,37 @@ const server = createServer(async (req, res) => {
     if (req.method === "POST" && retryPath) {
       await body(req);
       const taskId = requireSafeParam(retryPath[1]);
+      let limitExceededMsg: string | null = null;
+      let missionId = "mission-none";
       await store.change(s => {
         const t = s.tasks.find(t => t.id === taskId);
-        if (!t || !["failed", "interrupted"].includes(t.status)) throw new Error("No es posible reintentar esta tarea");
-        t.status = "pending"; t.error = null; t.finishedAt = null;
-        store.event(s, "task.retry", `Tarea habilitada para reintento: ${t.title}`, t.id);
+        if (!t || !["failed", "interrupted", "cancelled"].includes(t.status)) throw new Error("No es posible reintentar esta tarea");
+        missionId = t.missionId;
+        const currentAttempt = t.attempt ?? 1;
+        const maxAttempts = t.maxAttempts ?? 3;
+        if (currentAttempt >= maxAttempts) {
+          limitExceededMsg = `Límite de reintentos excedido (${currentAttempt}/${maxAttempts} intentos). Se requiere intervención del operador.`;
+          return;
+        }
+        t.attempt = currentAttempt + 1;
+        t.status = "pending";
+        t.error = null;
+        t.finishedAt = null;
+        store.event(s, "task.retry", `Tarea habilitada para reintento (intento ${t.attempt}/${maxAttempts}): ${t.title}`, t.id);
       });
+      if (limitExceededMsg) {
+        void store.securityAudit.logEvent({
+          missionId,
+          taskId,
+          providerId: "system",
+          action: "command.execute",
+          policyApplied: "RETRY_LIMIT_GATE",
+          decision: "DENY",
+          reason: limitExceededMsg,
+          details: { taskId }
+        });
+        return send(res, 400, { error: limitExceededMsg, maxAttemptsExceeded: true });
+      }
       return send(res, 200, { ok: true });
     }
     if (req.method === "GET") {

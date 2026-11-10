@@ -1,8 +1,16 @@
 import type { ApprovalRequest } from "./contracts/common.ts";
 import type { ContextCheckpoint, MemoryEntry } from "./contracts/memory.ts";
 import type { VerificationResult } from "./contracts/orchestration.ts";
+import type { RoutingDecision, RiskTier } from "./router/senior-router.ts";
 
-export type TaskStatus = "pending" | "running" | "completed" | "failed" | "interrupted";
+export type TaskStatus =
+  | "pending"
+  | "awaiting-approval"
+  | "running"
+  | "completed"
+  | "failed"
+  | "interrupted"
+  | "cancelled";
 export type Engine = "codex" | "opencode" | "manual";
 export type AgentRole = "director" | "scout" | "architect" | "implementer" | "reviewer";
 
@@ -46,6 +54,11 @@ export interface Task {
   requestedModel?: string | null;
   effectiveModel?: string | null;
   sessionId?: string | null;
+  routingDecision?: RoutingDecision;
+  selectionReason?: string;
+  riskTier?: RiskTier;
+  attempt?: number;
+  maxAttempts?: number;
 }
 export interface EventLog {
   id: string;

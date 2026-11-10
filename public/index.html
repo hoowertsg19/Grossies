@@ -4,66 +4,267 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="theme-color" content="#0a0e17" />
-  <title>Grossie — AI Office</title>
+  <title>Grossie — AI Office & Orchestrator</title>
   <link rel="stylesheet" href="/styles.css" />
   <script defer src="/app.js"></script>
 </head>
 <body>
   <div class="layout">
     <aside class="sidebar">
-      <div class="brand"><div class="brand-icon">G</div><div><strong>Grossie</strong><small>AI ORCHESTRATION</small></div></div>
+      <div class="brand">
+        <div class="brand-icon">G</div>
+        <div><strong>Grossie</strong><small>AI ORCHESTRATION</small></div>
+      </div>
       <div class="section-label">WORKSPACE</div>
       <nav aria-label="Navegación">
         <button class="nav active" data-view="overview"><span>◈</span> Oficina</button>
+        <button class="nav" data-view="checkpoints"><span>⎈</span> Checkpoints & QA</button>
         <button class="nav" data-view="memory"><span>▤</span> Memoria</button>
-        <button class="nav" data-view="providers"><span>◫</span> Proveedores</button>
+        <button class="nav" data-view="providers"><span>◫</span> Proveedores & Cuotas</button>
         <button class="nav" data-view="history"><span>◷</span> Historial</button>
       </nav>
       <div class="section-label">PROYECTOS</div>
       <div id="projectList" class="project-list"></div>
       <button id="newProjectButton" class="add-project">+ Añadir proyecto local</button>
-      <div class="sidebar-bottom"><div class="online-dot"></div><span>Instancia local</span><small>v0.1.0</small></div>
+      <div class="sidebar-bottom">
+        <div class="online-dot"></div>
+        <span>Instancia local</span>
+        <small>Sprint 4 · v0.2.0</small>
+      </div>
     </aside>
     <main class="main">
       <header class="header">
-        <div><div class="eyebrow">TU CENTRO DE CONTROL</div><h1>Grossie <span>Office</span></h1><p class="subtitle">Un proyecto, múltiples agentes, una memoria.</p></div>
-        <div class="top-right"><span class="tag">LOCAL · 127.0.0.1</span><span class="tag yellow">SIN EJECUCIÓN AUTOMÁTICA</span></div>
+        <div>
+          <div class="eyebrow">PANEL OPERATIVO MULTIAGENTE</div>
+          <h1>Grossie <span>Office</span></h1>
+          <p class="subtitle">Router Senior · Cuotas Honestadas · Checkpoints de Continuidad</p>
+        </div>
+        <div class="top-right">
+          <span class="tag">LOCAL · 127.0.0.1</span>
+          <span class="tag yellow">ACCIONES AUTORIZADAS</span>
+        </div>
       </header>
       <div id="toast" class="toast" role="status" aria-live="polite"></div>
       <section id="overview" class="view active-view">
         <div class="stats">
-          <div class="stat"><span>AGENTES CONFIGURADOS</span><strong id="agentCount">6</strong><small>Los modelos reales se verificarán al conectar</small></div>
-          <div class="stat"><span>MISIONES</span><strong id="missionCount">0</strong><small>Guardadas permanentemente</small></div>
-          <div class="stat"><span>TAREAS FINALIZADAS</span><strong id="finishedCount">0</strong><small>Con resultado trazable</small></div>
-          <div class="stat"><span>CUOTAS</span><strong class="small-value">Sin medición</strong><small>No inventamos porcentajes</small></div>
+          <div class="stat">
+            <span>AGENTES CONFIGURADOS</span>
+            <strong id="agentCount">6</strong>
+            <small>Roles operativos definidos</small>
+          </div>
+          <div class="stat">
+            <span>MISIONES</span>
+            <strong id="missionCount">0</strong>
+            <small>Con selección auditable</small>
+          </div>
+          <div class="stat">
+            <span>TAREAS FINALIZADAS</span>
+            <strong id="finishedCount">0</strong>
+            <small>Con resultado trazable</small>
+          </div>
+          <div class="stat">
+            <span>CUOTAS VERIFICADAS</span>
+            <strong id="quotaIndicator" class="small-value">N/D</strong>
+            <small>Sin métricas inventadas</small>
+          </div>
         </div>
         <div class="dash-grid">
           <div class="left-column">
             <section class="panel office-panel">
-              <div class="panel-head"><div><span class="eyebrow">GROSSIE HQ</span><h2>La oficina</h2></div><span class="pill muted">Vista ilustrativa · estados reales</span></div>
-              <p class="hint">Selecciona una minifigura para consultar su función. En este primer MVP, solo Codex tiene ejecución real de análisis.</p>
-              <div class="office-stage"><div class="office-lines"></div><div class="agent-grid" id="agentGrid"></div><div class="office-sign">GROSSIE LABS <span>●</span> LOCAL ENVIRONMENT</div></div>
-              <div class="office-legend"><span><i class="status-dot idle"></i> Sin actividad</span><span><i class="status-dot running"></i> Ejecutando</span><span><i class="status-dot disabled"></i> Próxima integración</span></div>
+              <div class="panel-head">
+                <div><span class="eyebrow">GROSSIE HQ</span><h2>La oficina</h2></div>
+                <span class="pill muted">Vista ilustrativa · agentes y estados reales</span>
+              </div>
+              <p class="hint">Selecciona una minifigura para consultar su función, motor asignado y modelo efectivo verificado.</p>
+              <div class="office-stage">
+                <div class="office-lines"></div>
+                <div class="agent-grid" id="agentGrid"></div>
+                <div class="office-sign">GROSSIE LABS <span>●</span> LOCAL MULTI-AGENT RUNTIME</div>
+              </div>
+              <div class="office-legend">
+                <span><i class="status-dot idle"></i> Sin actividad</span>
+                <span><i class="status-dot running"></i> Ejecutando</span>
+                <span><i class="status-dot disabled"></i> Próxima integración</span>
+              </div>
             </section>
             <section class="panel mission-panel">
-              <div class="panel-head"><div><span class="eyebrow">MISION CONTROL</span><h2>Nueva misión</h2></div><span class="pill">ROUTER POR REGLAS</span></div>
-              <form id="missionForm"><label class="form-label" for="missionProject">Proyecto</label><select id="missionProject" required></select><label class="form-label" for="objective">¿Qué quieres construir?</label><textarea id="objective" rows="3" required minlength="12" maxlength="2000" placeholder="Ejemplo: analiza y prepara un plan para implementar el flujo principal de la aplicación de finanzas..."></textarea><div class="form-footer"><span>Primero planifica. No gastará tokens al crear la misión.</span><button class="primary-btn" type="submit">Crear plan <span>↗</span></button></div></form>
+              <div class="panel-head">
+                <div><span class="eyebrow">ROUTER SENIOR V1</span><h2>Nueva misión</h2></div>
+                <span class="pill">SELECCIÓN DETERMINISTA</span>
+              </div>
+              <form id="missionForm">
+                <label class="form-label" for="missionProject">Proyecto</label>
+                <select id="missionProject" required></select>
+
+                <label class="form-label" for="objective">¿Qué quieres construir o resolver?</label>
+                <textarea id="objective" rows="3" required minlength="12" maxlength="2000" placeholder="Ejemplo: analiza módulos existentes, diseña la solución con interfaces TypeScript y prepara el plan de implementación..."></textarea>
+
+                <div class="form-row">
+                  <div class="form-col">
+                    <label class="form-label" for="missionProviderPref">Preferencia de Proveedor</label>
+                    <select id="missionProviderPref">
+                      <option value="auto">🤖 Router Senior v1 (Automático)</option>
+                      <option value="prefer-codex">Codex CLI / OpenAI</option>
+                      <option value="prefer-opencode">OpenCode CLI</option>
+                      <option value="prefer-free">Económico / Gratuito (GLM 5.3 Flash)</option>
+                    </select>
+                  </div>
+                  <div class="form-col">
+                    <label class="form-label" for="missionRiskTier">Nivel de Riesgo</label>
+                    <select id="missionRiskTier">
+                      <option value="low">Bajo (Solo lectura / Análisis)</option>
+                      <option value="medium" selected>Medio (Escritura en worktree)</option>
+                      <option value="critical">Crítico (Exige autorización explícita)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="form-checkbox">
+                  <input type="checkbox" id="enableOpenCodeExec" />
+                  <label for="enableOpenCodeExec">Habilitar ejecución automatizada en OpenCode (reemplaza traspaso manual)</label>
+                </div>
+
+                <div class="form-footer">
+                  <span>Planificación offline con selección auditable. Cero consumo de cuota al crear.</span>
+                  <button class="primary-btn" type="submit">Crear plan con Router <span>↗</span></button>
+                </div>
+              </form>
             </section>
-            <section class="panel"><div class="panel-head"><div><span class="eyebrow">EJECUCIÓN Y VERIFICACIÓN</span><h2>Tareas</h2></div><select id="missionPicker" class="mission-picker" aria-label="Seleccionar misión"><option value="">Sin misión</option></select></div><div id="taskList" class="task-list"><div class="empty">Crea una misión para ver su plan de trabajo.</div></div></section>
+            <section class="panel">
+              <div class="panel-head">
+                <div><span class="eyebrow">SUPERVISIÓN Y ACCIONES</span><h2>Tareas de la misión</h2></div>
+                <select id="missionPicker" class="mission-picker" aria-label="Seleccionar misión">
+                  <option value="">Sin misión</option>
+                </select>
+              </div>
+              <div id="taskList" class="task-list">
+                <div class="empty">Crea una misión para ver su plan de trabajo.</div>
+              </div>
+            </section>
           </div>
           <div class="right-column">
-            <section class="panel agent-detail"><div class="panel-head"><div><span class="eyebrow">INSPECTOR</span><h2>Agente</h2></div><span class="pill">SELECCIÓN</span></div><div id="selectedAgent" class="detail-content">Selecciona un agente de la oficina.</div></section>
-            <section class="panel"><div class="panel-head"><div><span class="eyebrow">USAGE INTELLIGENCE</span><h2>Proveedores</h2></div><button class="mini-btn" id="refreshProviders">Comprobar CLI</button></div><div id="providerPreview"></div><p class="tiny-note">Instalado ≠ autenticado. Los límites solo aparecerán si existe una fuente autorizada y verificable.</p></section>
-            <section class="panel"><div class="panel-head"><div><span class="eyebrow">LONG-TERM CONTEXT</span><h2>Memoria</h2></div><span class="pill muted">Por proyecto</span></div><p class="hint">La memoria aprobada viajará con cada tarea, incluso al cambiar de modelo.</p><textarea id="memoryPreview" class="memory-textarea" rows="6" placeholder="Decisiones, arquitectura, restricciones..."></textarea><button id="saveMemory" class="secondary-btn">Guardar memoria aprobada</button></section>
+            <section class="panel agent-detail">
+              <div class="panel-head">
+                <div><span class="eyebrow">INSPECTOR</span><h2>Detalle de Agente</h2></div>
+                <span class="pill">SELECCIÓN</span>
+              </div>
+              <div id="selectedAgent" class="detail-content">Selecciona un agente de la oficina.</div>
+            </section>
+            <section class="panel">
+              <div class="panel-head">
+                <div><span class="eyebrow">CONECTIVIDAD Y ESTADOS</span><h2>Proveedores</h2></div>
+                <button class="mini-btn" id="refreshProviders">Actualizar estado</button>
+              </div>
+              <div id="providerPreview"></div>
+              <p class="tiny-note">Instalado ≠ autenticado. Cuotas reportan <strong>N/D</strong> salvo que el CLI oficial exponga métricas verificables.</p>
+            </section>
+            <section class="panel">
+              <div class="panel-head">
+                <div><span class="eyebrow">LONG-TERM CONTEXT</span><h2>Memoria del proyecto</h2></div>
+                <span class="pill muted">Compartida</span>
+              </div>
+              <p class="hint">La memoria verificada acompaña a los agentes en cada tarea, asegurando continuidad.</p>
+              <textarea id="memoryPreview" class="memory-textarea" rows="6" placeholder="Decisiones, arquitectura, restricciones..."></textarea>
+              <button id="saveMemory" class="secondary-btn">Guardar memoria</button>
+            </section>
           </div>
         </div>
       </section>
-      <section id="memory" class="view"><div class="panel wide"><span class="eyebrow">PERSISTENCIA</span><h2>Memoria compartida del proyecto</h2><p class="hint">La memoria es independiente de proveedores. Puedes editarla, revisar los resultados de cada agente y guardar solo hallazgos que hayas aprobado.</p><textarea id="memoryPage" class="memory-textarea expanded" rows="17"></textarea><button class="primary-btn" id="saveMemoryPage">Guardar memoria</button><p class="tiny-note">Almacenamiento en <code>.grossie/state.json</code>. Este MVP es local, no tiene sincronización en la nube ni copias de seguridad automáticas.</p></div></section>
-      <section id="providers" class="view"><div class="panel wide"><span class="eyebrow">CONNECTORS</span><h2>Integraciones y cuotas</h2><p class="hint">Se muestran estados comprobables, nunca porcentajes inventados. La detección de CLI es solo el primer paso; autenticación y cuotas reales se implementarán después.</p><div id="providerFull" class="provider-full"></div><button class="primary-btn" id="refreshProvidersFull">Comprobar herramientas instaladas</button></div></section>
-      <section id="history" class="view"><div class="panel wide"><span class="eyebrow">EVENT LOG</span><h2>Historial de Grossie</h2><p class="hint">Eventos persistidos. El log crudo de Codex, si se ejecuta, queda en <code>.grossie/logs/</code>.</p><div id="eventList" class="event-list"></div></div></section>
+
+      <!-- Vista de Checkpoints y Verificación Formal (GROS-19) -->
+      <section id="checkpoints" class="view">
+        <div class="panel wide">
+          <div class="panel-head">
+            <div>
+              <span class="eyebrow">CONTINUIDAD Y PROVENIENCIA</span>
+              <h2>Checkpoints y Verificación Formal</h2>
+            </div>
+            <button class="secondary-btn" id="refreshCheckpointsBtn">Actualizar Checkpoint</button>
+          </div>
+          <p class="hint">
+            Los checkpoints garantizan la continuidad entre procesos y proveedores (Codex ↔ OpenCode).
+            Solo verificaciones formales independientes pueden marcar una misión como <code>verificationPassed: true</code>.
+          </p>
+
+          <div class="checkpoint-container">
+            <div id="checkpointSummary" class="checkpoint-card">
+              <div class="empty">Selecciona una misión para consultar sus checkpoints de continuidad.</div>
+            </div>
+
+            <div class="section-label" style="margin-top: 24px;">RESULTADOS DE VERIFICACIÓN QA</div>
+            <div id="verificationSummary" class="verification-card">
+              <div class="empty">No se han registrado verificaciones formales para esta misión.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="memory" class="view">
+        <div class="panel wide">
+          <span class="eyebrow">PERSISTENCIA</span>
+          <h2>Memoria compartida del proyecto</h2>
+          <p class="hint">La memoria es independiente de proveedores. Puedes editarla, revisar los resultados de cada agente y guardar solo hallazgos que hayas aprobado.</p>
+          <textarea id="memoryPage" class="memory-textarea expanded" rows="17"></textarea>
+          <button class="primary-btn" id="saveMemoryPage">Guardar memoria</button>
+          <p class="tiny-note">Almacenamiento atómico en <code>.grossie/state.json</code>.</p>
+        </div>
+      </section>
+
+      <section id="providers" class="view">
+        <div class="panel wide">
+          <div class="panel-head">
+            <div>
+              <span class="eyebrow">HEALTH & QUOTAS REGISTRY</span>
+              <h2>Estado unificado de conectores y cuotas</h2>
+            </div>
+            <button class="primary-btn" id="refreshProvidersFull">Consultar herramientas y cuotas</button>
+          </div>
+          <p class="hint">
+            GROS-18: Estados comprobables, sin porcentajes ficticios ni APIs privadas.
+            Toda métrica no verificable de forma oficial se presenta honestamente como <strong>N/D</strong>.
+          </p>
+          <div id="providerFull" class="provider-full"></div>
+        </div>
+      </section>
+
+      <section id="history" class="view">
+        <div class="panel wide">
+          <span class="eyebrow">EVENT LOG</span>
+          <h2>Historial de eventos y auditoría</h2>
+          <p class="hint">Registro secuencial persistido de decisiones, cambios de estado y ejecuciones.</p>
+          <div id="eventList" class="event-list"></div>
+        </div>
+      </section>
     </main>
   </div>
-  <div id="modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><div class="modal"><h2 id="modalTitle">Nuevo proyecto</h2><p class="hint">Indica una carpeta local que ya exista. Grossie nunca crea ni modifica el repositorio al registrar el proyecto.</p><form id="projectForm"><label class="form-label">Nombre<input id="projectName" required maxlength="80" placeholder="UAM Connect" /></label><label class="form-label">Ruta absoluta en Windows<input id="projectWorkspace" required placeholder="D:\\bolsa_trabajo_uam" /></label><div class="modal-buttons"><button type="button" class="secondary-btn" id="cancelModal">Cancelar</button><button type="submit" class="primary-btn">Añadir</button></div></form></div></div>
-  <div id="manualModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="manualTitle"><div class="modal"><h2 id="manualTitle">Registrar traspaso manual</h2><p class="hint">Pega la respuesta que obtuviste en OpenCode/Antigravity. Grossie la conservará como resultado de esta tarea; no afirmará haber ejecutado ese modelo.</p><form id="manualForm"><textarea id="manualOutput" rows="8" required minlength="15" maxlength="12000" placeholder="Resumen del trabajo realizado, decisiones, pruebas y pendientes..."></textarea><div class="modal-buttons"><button type="button" class="secondary-btn" id="cancelManual">Cancelar</button><button type="submit" class="primary-btn">Guardar traspaso</button></div></form></div></div>
+
+  <div id="modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal">
+      <h2 id="modalTitle">Nuevo proyecto</h2>
+      <p class="hint">Indica una carpeta local que ya exista. Grossie nunca crea ni modifica el repositorio al registrar el proyecto.</p>
+      <form id="projectForm">
+        <label class="form-label">Nombre<input id="projectName" required maxlength="80" placeholder="Mi Proyecto" /></label>
+        <label class="form-label">Ruta absoluta en Windows<input id="projectWorkspace" required placeholder="D:\\mi_proyecto" /></label>
+        <div class="modal-buttons">
+          <button type="button" class="secondary-btn" id="cancelModal">Cancelar</button>
+          <button type="submit" class="primary-btn">Añadir</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="manualModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="manualTitle">
+    <div class="modal">
+      <h2 id="manualTitle">Registrar traspaso manual</h2>
+      <p class="hint">Pega la respuesta obtenida del modelo o entorno externo. Grossie la conservará como resultado de esta tarea.</p>
+      <form id="manualForm">
+        <textarea id="manualOutput" rows="8" required minlength="15" maxlength="12000" placeholder="Resumen del trabajo realizado, decisiones, pruebas y pendientes..."></textarea>
+        <div class="modal-buttons">
+          <button type="button" class="secondary-btn" id="cancelManual">Cancelar</button>
+          <button type="submit" class="primary-btn">Guardar traspaso</button>
+        </div>
+      </form>
+    </div>
+  </div>
 </body>
 </html>
