@@ -2,6 +2,10 @@ export type * from "./common.ts";
 export type * from "./provider.ts";
 export type * from "./memory.ts";
 export type * from "./orchestration.ts";
+export type * from "./ui-contracts.ts";
+export {
+  deriveLegoAnimationState
+} from "./ui-contracts.ts";
 export {
   canExecuteWithPermissions,
   canRetryTask,
