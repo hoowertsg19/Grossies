@@ -11,7 +11,7 @@
 
 import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { SecurityAuditLogger } from "../security/audit-logger.ts";
 import type { WorktreeLockInfo, WorktreeMetadata } from "./types.ts";
@@ -216,7 +216,19 @@ export class WorktreeManager {
   private async assertContainedPath(candidate: string): Promise<string> {
     const realRoot = await fs.realpath(this.worktreesRoot).catch(() => resolve(this.worktreesRoot));
     const resolved = resolve(candidate);
-    const rel = relative(realRoot, resolved);
+    let realCandidate = resolved;
+    try {
+      realCandidate = await fs.realpath(resolved);
+    } catch {
+      try {
+        const parentDir = dirname(resolved);
+        const realParent = await fs.realpath(parentDir);
+        realCandidate = join(realParent, basename(resolved));
+      } catch {
+        // El directorio padre tampoco existe aún en disco; usar resolved
+      }
+    }
+    const rel = relative(realRoot, realCandidate);
     if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
       throw new Error(`Ruta fuera del directorio de worktrees autorizado: ${candidate}`);
     }
