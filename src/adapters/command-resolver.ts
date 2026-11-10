@@ -1,6 +1,6 @@
 import { access, readFile, realpath, stat } from "node:fs/promises";
 import { constants } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { posix, win32 } from "node:path";
 
 /**
  * Resolución segura del comando Codex SIN shell.
@@ -49,22 +49,29 @@ function isPermissionError(err: unknown): boolean {
   return PERMISSION_CODES.has((err as NodeJS.ErrnoException)?.code ?? "");
 }
 
-function pathEntries(env: NodeJS.ProcessEnv = process.env): string[] {
+function getPathImpl(platform: NodeJS.Platform = process.platform) {
+  return platform === "win32" ? win32 : posix;
+}
+
+function pathEntries(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string[] {
   if (!env) return [];
   const key = Object.keys(env).find(k => k.toUpperCase() === "PATH");
   const raw = key ? env[key] ?? "" : "";
-  return raw.split(delimiter).map(p => p.trim().replace(/^"|"$/g, "")).filter(p => p && isAbsolute(p));
+  const p = getPathImpl(platform);
+  return raw.split(p.delimiter).map(entry => entry.trim().replace(/^"|"$/g, "")).filter(entry => entry && p.isAbsolute(entry));
 }
 
 /** Busca un nombre de archivo en los directorios de PATH sin ejecutarlo. */
 export async function locateInPath(
   fileNames: string[],
   env: NodeJS.ProcessEnv,
-  deps: ResolverDeps = defaultDeps
+  deps: ResolverDeps = defaultDeps,
+  platform: NodeJS.Platform = process.platform
 ): Promise<string | null> {
-  for (const dir of pathEntries(env)) {
+  const p = getPathImpl(platform);
+  for (const dir of pathEntries(env, platform)) {
     for (const name of fileNames) {
-      const candidate = join(dir, name);
+      const candidate = p.join(dir, name);
       if (await deps.isFile(candidate)) return candidate;
     }
   }
@@ -77,7 +84,8 @@ const SHIM_EXE_ENTRY_PATTERN = /"%(?:~)?dp0%\\?((?!node\.exe\b)[^"%]+?\.exe)"\s+
 /** Extrae el entrypoint JS o binario nativo (.exe) de un shim npm (`cmd-shim`) y verifica que no salga de su carpeta. */
 export async function resolveShimEntrypoint(
   shimPath: string,
-  deps: ResolverDeps = defaultDeps
+  deps: ResolverDeps = defaultDeps,
+  platform: NodeJS.Platform = (shimPath.includes("\\") || shimPath.endsWith(".cmd")) ? "win32" : process.platform
 ): Promise<ResolvedCommand> {
   let content: string;
   try {
@@ -94,14 +102,15 @@ export async function resolveShimEntrypoint(
   if (!match) {
     return { state: "unsupported", command: null, prefixArgs: [], locatedAt: shimPath, reason: "El shim no declara un entrypoint verificable; no se ejecutará mediante shell" };
   }
-  const shimDir = dirname(shimPath);
-  const entry = resolve(shimDir, match[1].replace(/\\/g, "/"));
+  const p = getPathImpl(platform);
+  const shimDir = p.dirname(shimPath);
+  const entry = p.resolve(shimDir, match[1].replace(/\\/g, "/"));
   try {
     await deps.access(entry, constants.R_OK);
     const realEntry = await deps.realpath(entry);
     const realDir = await deps.realpath(shimDir);
-    const rel = relative(realDir, realEntry);
-    if (rel.startsWith("..") || isAbsolute(rel)) {
+    const rel = p.relative(realDir, realEntry);
+    if (rel.startsWith("..") || p.isAbsolute(rel)) {
       return { state: "unsupported", command: null, prefixArgs: [], locatedAt: shimPath, reason: "El entrypoint del shim apunta fuera de su directorio" };
     }
     if (isNativeExe) {
@@ -122,13 +131,13 @@ export async function resolveCliCommand(
   deps: ResolverDeps = defaultDeps
 ): Promise<ResolvedCommand> {
   if (platform === "win32") {
-    const native = await locateInPath([`${name}.exe`], env, deps);
+    const native = await locateInPath([`${name}.exe`], env, deps, platform);
     if (native) return { state: "executable", command: native, prefixArgs: [], locatedAt: native, reason: "Binario nativo localizado" };
-    const shim = await locateInPath([`${name}.cmd`], env, deps);
-    if (shim) return resolveShimEntrypoint(shim, deps);
+    const shim = await locateInPath([`${name}.cmd`], env, deps, platform);
+    if (shim) return resolveShimEntrypoint(shim, deps, platform);
     return { state: "missing", command: null, prefixArgs: [], locatedAt: null, reason: `${name} CLI no localizada en PATH` };
   }
-  const bin = await locateInPath([name], env, deps);
+  const bin = await locateInPath([name], env, deps, platform);
   if (!bin) return { state: "missing", command: null, prefixArgs: [], locatedAt: null, reason: `${name} CLI no localizada en PATH` };
   try {
     await deps.access(bin, constants.X_OK);

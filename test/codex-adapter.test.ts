@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn as nodeSpawn, type ChildProcess, type spawn } from "node:child_process";
@@ -221,9 +221,9 @@ test("M-2. Validación segura de rutas con fs.realpath() rechaza junctions/symli
     await symlink(realProjectDir, linkToProject, "junction");
     const validCheck = await validateProjectWorkspace(linkToProject);
     assert.equal(validCheck.valid, true);
-    assert.equal(validCheck.resolvedPath.toLowerCase(), realProjectDir.toLowerCase());
+    assert.equal(validCheck.resolvedPath.toLowerCase(), (await realpath(realProjectDir)).toLowerCase());
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -323,7 +323,7 @@ test("M-3, M-4 y m-1. Bloqueo de modelos con prefijo '-', filtrado de entorno y 
     assert.doesNotMatch(logContent, /sk-secret1234567890abcdef/);
     assert.doesNotMatch(logContent, /super_secret_escaped_123456/);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -353,7 +353,7 @@ test("5. Fallo de proceso devuelve run.failed con StructuredError redactado", as
     assert.equal(failed.error?.retryable, true);
     assert.doesNotMatch(failed.error?.message ?? "", /sk-1234567890123456/);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -438,7 +438,7 @@ setInterval(() => {}, 1000);
     assert.ok(breakGrandChildPid > 0);
     assert.equal(await waitForPidExit(breakGrandChildPid), true, "El proceso nieto debe morir cuando el consumidor cierra el iterable");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -509,7 +509,7 @@ test("9, 10 y m-2. Modelo efectivo nulo, integración con runner/Store y cancela
     assert.equal(raceTask.status, "interrupted");
     assert.equal(isRunning(raceTaskId), false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -697,6 +697,6 @@ test("11. Captura de thread_id y modelo efectivo desde JSONL sintético de Codex
     assert.equal(snapEmpty.sessionId, null, "Sin thread_id en stream, sessionId debe ser null");
     assert.equal(snapEmpty.effectiveModel, null, "Sin model en stream, effectiveModel debe ser null");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

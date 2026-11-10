@@ -57,8 +57,8 @@ async function main(): Promise<void> {
   console.log(`   Ubicación:      ${resolved.locatedAt ?? "no disponible"}`);
   console.log(`   Diagnóstico:    ${resolved.reason}\n`);
 
-  if (resolved.state !== "executable" || !resolved.command) {
-    console.error("❌ OpenCode CLI no está en estado ejecutable. No se puede continuar.");
+  if (isExecuteMode && (resolved.state !== "executable" || !resolved.command)) {
+    console.error("❌ OpenCode CLI no está en estado ejecutable. No se puede continuar con la ejecución en vivo.");
     process.exitCode = 1;
     return;
   }

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn as realSpawn, type ChildProcess, type spawn } from "node:child_process";
@@ -160,7 +160,7 @@ test("1. OpenCode ausente (missing), bloqueado (blocked), shim inválido (unsupp
     const ocCheck = await validateProjectWorkspace(ocDir);
     assert.equal(ocCheck.valid, false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -339,7 +339,7 @@ test("4 y 5. Inicio de sesión, streaming de eventos, effectiveModel desconocido
     assert.equal(completedVerified.effectiveModel, "openai/gpt-5");
     assert.equal(completedVerified.modelVerified, true);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -391,7 +391,7 @@ test("6. Error del proveedor o límite de cuota se clasifica correctamente en St
     assert.equal(exitFailed.error?.category, "process");
     assert.equal(exitFailed.error?.retryable, true);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -469,7 +469,7 @@ setInterval(() => {}, 1000);
     assert.ok(breakGrandChildPid > 0);
     assert.equal(await waitForPidExit(breakGrandChildPid), true);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -570,7 +570,7 @@ test("8. Redacción de credenciales en logs/eventos y aislamiento estricto de va
     assert.doesNotMatch(logContent, /sk-abcdef1234567890abcdef/);
     assert.doesNotMatch(logContent, /leaked_secret_987654/);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -683,7 +683,7 @@ test("9. Bloqueo activo de herramientas de escritura, shell, subagentes, lectura
       assert.ok(killerInvoked || childKilled, "Debe solicitar la terminación inmediata del árbol de procesos");
     }
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -789,7 +789,7 @@ test("10. Persistencia de eventos, resultados y checkpoints tras ejecución de O
     assert.equal(cancelledTask.status, "interrupted");
     assert.equal(isRunning(raceTaskId), false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -939,7 +939,7 @@ test("12. Integración real offline contra el binario opencode instalado (contra
     assert.equal(agents.explore?.disabled, true);
     assert.equal(agents.general?.disabled, true);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -1090,7 +1090,7 @@ test("13. Selección explícita de modelos gratuitos OpenCode, prohibición de f
     assert.equal(completedNoMetrics.modelVerified, false, "modelVerified debe ser false");
     assert.equal(completedNoMetrics.tokensUsed, null, "tokensUsed debe ser null si no se reportaron");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -1193,7 +1193,7 @@ test("14. Preparación de misión E2E en fixture aislado (README.md sintético),
 
     // 14e. Verificar contrato exacto de CLI y directiva de solo lectura
     assert.ok(capturedCliCommand, "Debe ejecutar un comando de CLI resuelto");
-    assert.equal(capturedCwd.toLowerCase(), fixtureDir.toLowerCase(), "cwd debe ser el workspace validado del fixture");
+    assert.equal(capturedCwd.toLowerCase(), (await realpath(fixtureDir)).toLowerCase(), "cwd debe ser el workspace validado del fixture");
     assert.equal(capturedCliArgs[0], "run");
     assert.equal(capturedCliArgs[1], "--standalone");
     assert.equal(capturedCliArgs[2], "--format");

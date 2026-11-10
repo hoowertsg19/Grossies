@@ -525,6 +525,6 @@ test("GROS-HTTP.1: Flujo E2E completo vía HTTP (crear misión con Router, audit
     assert.equal(opencode.executeCalls, openCodeCallsBefore, "El sondeo pasivo nunca debe llamar a execute() de OpenCode");
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn as nodeSpawn } from "node:child_process";
@@ -804,7 +804,7 @@ test("M-2. Evidencia Git verificable: fallo de git status no reporta clean:true,
         return { ok: true, stdout: " M src/real-modified.ts\n?? docs/spec.md\n", code: 0 };
       }
     });
-    assert.equal(inspectedCwd.toLowerCase(), projectRepoDir.toLowerCase());
+    assert.equal(inspectedCwd.toLowerCase(), (await realpath(projectRepoDir)).toLowerCase());
     assert.equal(cp.headGitSha, "99887766554433", "El SHA real de Git no puede ser sobrescrito por parámetros externos");
     assert.deepEqual(cp.modifiedFiles, ["src/real-modified.ts"], "Los archivos modificados reales no pueden ser sobrescritos");
     assert.equal(cp.workspaceStatus?.clean, false);

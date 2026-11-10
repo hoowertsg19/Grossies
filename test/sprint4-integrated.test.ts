@@ -365,7 +365,7 @@ test("GROS-S4.5: Fallo de verificación QA con reintento controlado dentro de l�
     const canRetryFurther = (taskNow.attempt || 1) < (taskNow.maxAttempts || 3);
     assert.equal(canRetryFurther, false, "Al alcanzar maxAttempts (3), no se deben permitir reintentos automáticos");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -400,7 +400,7 @@ test("GROS-S4.6: Cancelación de tarea activa y transición a estado interrumpid
     assert.equal(taskFinal?.status, "interrupted", "La tarea cancelada debe quedar en estado interrupted");
     assert.equal(isRunning(taskId), false, "isRunning debe retornar false tras la cancelación");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -452,7 +452,7 @@ test("GROS-S4.7: Persistencia del estado completo tras reinicio (GROS-17 / GROS-
       assert.equal(checkpoint.headGitSha, "sha-test-head");
     }
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -488,7 +488,7 @@ test("GROS-S4.8: Visualización y preservación de sesiones, modelos y checkpoin
     assert.equal(summary?.status, "completed");
     assert.equal(summary?.effectiveModel, "codex-fast-effective");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -573,7 +573,7 @@ test("GROS-S4.10: Ausencia de llamadas a modelos durante sondeo de UI o carga de
     const runningTasks = snap.tasks.filter(t => t.status === "running");
     assert.equal(runningTasks.length, 0, "Ninguna tarea debe pasar a estado running por mero sondeo");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -637,7 +637,7 @@ test("GROS-S4.11: Tarea con requiresApproval bloquea ejecución hasta resolució
     await executeTask(store, criticalTaskId, { codex });
     assert.equal(store.snapshot().tasks.find(t => t.id === criticalTaskId)!.status, "completed");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -684,6 +684,6 @@ test("GROS-S4.12: Rechazo atómico de reintentos concurrentes duplicados (GROS-1
     assert.equal(rejected.length, 1, "La solicitud duplicada concurrente debe ser rechazada");
     assert.equal(store.snapshot().tasks.find(t => t.id === taskId)!.attempt, 2, "El contador de intentos debe ser exactamente 2");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
