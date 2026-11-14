@@ -17,7 +17,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createServer, type Server } from "node:http";
@@ -33,6 +33,7 @@ import type { OperatorPreferences } from "../src/router/senior-router.ts";
 import { validateProjectWorkspace } from "../src/adapters/process-utils.ts";
 import { isSafeIdentifier } from "../src/handoff.ts";
 import { AuthBoundary } from "../src/security/index.ts";
+import { readPublicAsset } from "../src/static-assets.ts";
 import type {
   ProviderAdapter,
   ExecutionEvent,
@@ -162,7 +163,11 @@ function createPlaywrightTestServer(
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff"
     });
-    res.end(typeof value === "string" ? value : JSON.stringify(value));
+    if (Buffer.isBuffer(value) || typeof value === "string") {
+      res.end(value);
+      return;
+    }
+    res.end(JSON.stringify(value));
   }
 
   async function body(req: any): Promise<Record<string, unknown>> {
@@ -386,14 +391,9 @@ function createPlaywrightTestServer(
       }
 
       if (req.method === "GET") {
-        const files: Record<string, [string, string]> = {
-          "/": ["index.html", "text/html; charset=utf-8"],
-          "/styles.css": ["styles.css", "text/css; charset=utf-8"],
-          "/app.js": ["app.js", "text/javascript; charset=utf-8"]
-        };
-        const target = files[pathname];
-        if (target) {
-          return send(res, 200, await readFile(join(rootDir, "public", target[0]), "utf8"), target[1]);
+        const asset = await readPublicAsset(rootDir, pathname);
+        if (asset) {
+          return send(res, 200, asset.content, asset.contentType);
         }
       }
       return send(res, 404, { error: "No encontrado" });
