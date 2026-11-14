@@ -4,7 +4,16 @@ export type * from "./memory.ts";
 export type * from "./orchestration.ts";
 export type * from "./ui-contracts.ts";
 export {
-  deriveLegoAnimationState
+  ALL_LEGO_ANIMATION_STATES,
+  ANIMATION_CLIP_MAP,
+  CHARACTER_CONFIGS,
+  HQ_ZONES,
+  deriveFaceExpression,
+  deriveLegoAnimationState,
+  deriveMonitorDisplayState,
+  deriveStationStatesFromSnapshot,
+  resolveCharacterConfig,
+  selectPrimaryTaskForAgent
 } from "./ui-contracts.ts";
 export {
   canExecuteWithPermissions,

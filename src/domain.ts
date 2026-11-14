@@ -83,7 +83,7 @@ export const AGENTS: Agent[] = [
   { id: "astra", name: "Astra", role: "director", engine: "codex", preferredModel: null, enabled: false, visual: "violet" },
   { id: "luna", name: "Luna", role: "scout", engine: "codex", preferredModel: null, enabled: true, visual: "blue" },
   { id: "sol", name: "Sol", role: "architect", engine: "codex", preferredModel: null, enabled: true, visual: "orange" },
-  { id: "copilot", name: "Copilot", role: "implementer", engine: "opencode", preferredModel: null, enabled: false, visual: "green" },
+  { id: "copilot", name: "Terra", role: "implementer", engine: "opencode", preferredModel: null, enabled: false, visual: "green" },
   { id: "qa", name: "Verifier", role: "reviewer", engine: "codex", preferredModel: null, enabled: true, visual: "rose" },
   { id: "argon", name: "Argon", role: "reviewer", engine: "manual", preferredModel: null, enabled: false, visual: "aqua" }
 ];
