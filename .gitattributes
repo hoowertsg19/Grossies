@@ -1,0 +1,4 @@
+public/app.js -whitespace
+*.glb binary
+*.blend binary
+*.png binary
