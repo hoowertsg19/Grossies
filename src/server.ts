@@ -1,5 +1,4 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -14,6 +13,7 @@ import { validateProjectWorkspace } from "./adapters/process-utils.ts";
 import { isSafeIdentifier } from "./handoff.ts";
 import { AuthBoundary } from "./security/index.ts";
 import type { MemoryCategory } from "./contracts/index.ts";
+import { readPublicAsset } from "./static-assets.ts";
 
 const here = fileURLToPath(new URL("..", import.meta.url));
 const root = resolve(here);
@@ -32,8 +32,18 @@ const launchInProgress = new Set<string>();
 await store.init();
 
 function send(res: ServerResponse, code: number, value: unknown, type = "application/json; charset=utf-8") {
-  res.writeHead(code, { "Content-Type": type, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'", "X-Frame-Options": "DENY" });
-  res.end(typeof value === "string" ? value : JSON.stringify(value));
+  res.writeHead(code, {
+    "Content-Type": type,
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; worker-src 'self' blob:",
+    "X-Frame-Options": "DENY"
+  });
+  if (Buffer.isBuffer(value) || typeof value === "string") {
+    res.end(value);
+    return;
+  }
+  res.end(JSON.stringify(value));
 }
 async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
   if (!req.headers["content-type"]?.startsWith("application/json")) throw new Error("Se requiere Content-Type application/json");
@@ -397,13 +407,8 @@ const server = createServer(async (req, res) => {
       return send(res, 200, { ok: true });
     }
     if (req.method === "GET") {
-      const files: Record<string, [string, string]> = {
-        "/": ["index.html", "text/html; charset=utf-8"],
-        "/styles.css": ["styles.css", "text/css; charset=utf-8"],
-        "/app.js": ["app.js", "text/javascript; charset=utf-8"]
-      };
-      const target = files[pathname];
-      if (target) return send(res, 200, await readFile(join(root, "public", target[0]), "utf8"), target[1]);
+      const asset = await readPublicAsset(root, pathname);
+      if (asset) return send(res, 200, asset.content, asset.contentType);
     }
     return send(res, 404, { error: "No encontrado" });
   } catch (e: unknown) {
