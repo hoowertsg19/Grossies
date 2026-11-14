@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="theme-color" content="#0a0e17" />
   <title>Grossie — AI Office & Orchestrator</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563eb'/%3E%3Ccircle cx='11' cy='10' r='3' fill='%2393c5fd'/%3E%3Ccircle cx='21' cy='10' r='3' fill='%2393c5fd'/%3E%3Ctext x='16' y='25' text-anchor='middle' font-family='sans-serif' font-weight='bold' font-size='15' fill='white'%3EG%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
   <script defer src="/app.js"></script>
 </head>
@@ -73,18 +74,19 @@
             <section class="panel office-panel">
               <div class="panel-head">
                 <div><span class="eyebrow">GROSSIE HQ</span><h2>La oficina</h2></div>
-                <span class="pill muted">Vista ilustrativa · agentes y estados reales</span>
+                <span class="pill muted">Escena 3D interactiva · estados reales</span>
               </div>
-              <p class="hint">Selecciona una minifigura para consultar su función, motor asignado y modelo efectivo verificado.</p>
+              <p class="hint">Haz clic en cualquier personaje o estación 3D (o usa las teclas 1–6 / selector 2D) para inspeccionar su función, motor asignado y animaciones en vivo.</p>
               <div class="office-stage">
-                <div class="office-lines"></div>
-                <div class="agent-grid" id="agentGrid"></div>
-                <div class="office-sign">GROSSIE LABS <span>●</span> LOCAL MULTI-AGENT RUNTIME</div>
+                <div id="officeStage3D" class="office-stage-3d"></div>
+                <div class="agent-grid hidden" id="agentGrid"></div>
+                <div class="office-sign">GROSSIE LABS <span>●</span> 3D MULTI-AGENT COMMAND CENTER</div>
               </div>
               <div class="office-legend">
-                <span><i class="status-dot idle"></i> Sin actividad</span>
-                <span><i class="status-dot running"></i> Ejecutando</span>
-                <span><i class="status-dot disabled"></i> Próxima integración</span>
+                <span><i class="status-dot idle"></i> En espera</span>
+                <span><i class="status-dot running"></i> Trabajando</span>
+                <span><i class="status-dot paused"></i> Aprobación / Pausa</span>
+                <span><i class="status-dot failed"></i> Error / Incidencia</span>
               </div>
             </section>
             <section class="panel mission-panel">

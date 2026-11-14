@@ -9,7 +9,7 @@
  *   node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/prepare-e2e.ts --execute
  */
 
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";

@@ -79,3 +79,47 @@
 
 .task-approval-box { border: 1px solid #72273c; background: #25121a; border-radius: 8px; padding: 12px 14px; margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
 .task-approval-box .task-meta { color: #fca4b0; }
+
+/* 3D Grossie HQ Stage & HUD */
+.hidden { display: none !important; }
+.office-stage { padding: 0; min-height: 490px; position: relative; overflow: hidden; }
+.office-stage-3d { width: 100%; min-height: 490px; position: relative; }
+.office-stage-3d.is-2d-mode { min-height: 0; }
+.office-stage .agent-grid { padding: 20px; position: relative; z-index: 2; }
+
+.hq-3d-wrapper { display: flex; flex-direction: column; width: 100%; height: 100%; background: #0c1422; }
+.hq-canvas-shell { width: 100%; height: 440px; position: relative; background: radial-gradient(circle at 50% 35%, #192842 0%, #0b1320 100%); }
+.hq-canvas-shell canvas { display: block; width: 100%; height: 100%; outline: none; }
+
+.hq-hud-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; background: rgba(12, 20, 34, 0.96); border-bottom: 1px solid #1e2d45; z-index: 3; }
+.hq-zone-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.hq-controls-right { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+
+.hq-pill-btn { background: #162236; color: #dbeafe; border: 1px solid #2a3e5c; border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer; transition: background 0.15s ease, border-color 0.15s ease; }
+.hq-pill-btn:hover { background: #1e304c; border-color: #4f73a8; }
+.hq-pill-btn.active { background: #1d4ed8; border-color: #60a5fa; color: #ffffff; }
+.hq-pill-btn.accent { background: #0f3a4a; border-color: #22d3ee; color: #cffafe; }
+.hq-pill-btn.accent:hover { background: #155166; }
+
+.hq-select-wrap { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #b9cadf; background: #162236; border: 1px solid #2a3e5c; border-radius: 6px; padding: 3px 8px; }
+.hq-select-wrap select { background: transparent; color: #f8fafc; border: none; font-size: 12px; font-weight: 600; cursor: pointer; }
+.hq-select-wrap select option { background: #0f172a; color: #f8fafc; }
+
+.hq-fallback-banner, .hq-fallback-notice { width: 100%; padding: 8px 12px; background: #3b230d; border: 1px solid #d97706; color: #fde68a; border-radius: 6px; font-size: 12px; font-weight: 500; }
+
+.inspector-agent-switcher { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.inspector-chip { background: #162236; color: #cbd5e1; border: 1px solid #2c405e; border-radius: 999px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.inspector-chip:hover { border-color: #60a5fa; color: #ffffff; }
+.inspector-chip.active { background: #2563eb; border-color: #93c5fd; color: #ffffff; }
+.inspector-anim-select { width: 100%; margin-top: 4px; background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 7px 10px; font-size: 13px; }
+
+.status-dot.paused { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; }
+.status-dot.failed { background: #ef4444; box-shadow: 0 0 8px #ef4444; }
+
+@media (max-width: 760px) {
+  .office-stage { min-height: 410px; }
+  .office-stage-3d { min-height: 410px; }
+  .hq-canvas-shell { height: 320px; }
+  .hq-hud-bar { padding: 8px; }
+  .hq-pill-btn { padding: 4px 8px; font-size: 11px; }
+}

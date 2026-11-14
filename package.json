@@ -10,13 +10,27 @@
   "scripts": {
     "dev": "node --disable-warning=ExperimentalWarning --watch --experimental-strip-types src/server.ts",
     "start": "node --disable-warning=ExperimentalWarning --experimental-strip-types src/server.ts",
-    "typecheck": "tsc --noEmit",
+    "build:3d": "node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/build-3d-assets.ts",
+    "validate:glb": "node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/validate-glb.ts",
+    "build:ui": "node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/build-ui.ts",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.ui.json --noEmit",
     "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test test/*.test.ts",
-    "check": "npm run typecheck && npm test"
+    "check": "npm run typecheck && npm run build:ui && npm run validate:glb && npm test"
   },
   "devDependencies": {
     "@types/node": "^22.19.17",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@types/three": "^0.187.0",
+    "esbuild": "^0.28.2",
     "playwright": "^1.65.0",
     "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "@react-three/drei": "^10.7.9",
+    "@react-three/fiber": "^9.8.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "three": "^0.187.0"
   }
 }
